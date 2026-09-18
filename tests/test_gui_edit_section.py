@@ -82,7 +82,14 @@ def test_edit_section_is_fourth_in_workflow_order(qtbot, tmp_path) -> None:
     window = _window(qtbot, tmp_path)
 
     titles = [s.title for s in window.side_panel.sections]
-    assert titles == ["Detection settings", "Brush", "Typesetting", "Edit"]
+    assert titles == [
+        "Detection settings",
+        "Brush",
+        "Typesetting",
+        "Edit",
+        "Global Stamps",
+        "Project Stamps",
+    ]
 
     section = _edit_section(window)
     assert isinstance(section, CollapsibleSection)
