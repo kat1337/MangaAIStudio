@@ -261,13 +261,42 @@ def test_stamps_body_rename_delete_signals_payload(qapp) -> None:
 
 
 @pytest.mark.gui
-def test_stamps_body_start_drag_smoke_no_raise(qtbot) -> None:
-    """startDrag does not raise in the test env (exec returns immediately
-    with no mouse) — the OS drag is NEVER simulated."""
+def test_stamps_body_start_drag_smoke_no_raise(
+    qtbot, monkeypatch
+) -> None:
+    """startDrag builds a QDrag carrying the STAMP_MIME payload — exec is
+    stubbed (the real native drag loop BLOCKS on Windows with no mouse
+    button held, so the OS drag is never entered)."""
     body = StampsBody()
     body.set_stamps(_stamp_dicts(1))
     body.setCurrentRow(0)
+
+    execed: list = []
+    drags: list = []
+
+    class _StubDrag:
+        def __init__(self, _parent) -> None:
+            self.mime_data = None
+            drags.append(self)
+
+        def setMimeData(self, mime) -> None:  # noqa: N802
+            self.mime_data = mime
+
+        def setPixmap(self, _pixmap) -> None:  # noqa: N802
+            pass
+
+        def exec(self, _actions):
+            execed.append(True)
+            return Qt.DropAction.CopyAction
+
+    monkeypatch.setattr(stamps_panel, "QDrag", _StubDrag)
     body.startDrag(Qt.DropAction.CopyAction)  # must not raise
+
+    assert execed == [True]
+    payload = json.loads(
+        bytes(drags[0].mime_data.data(STAMP_MIME)).decode("utf-8")
+    )
+    assert payload["name"] == "S0"
 
 
 # ------------------------------------------------------------- Inspector
