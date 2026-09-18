@@ -469,6 +469,10 @@ class InspectorPanel(QWidget):
     # G-07-3 (plan 07-11): the Set-as-Default affordance's family emission —
     # MainWindow persists it under QSettings 'defaultFontFamily'.
     default_font_requested = Signal(str)
+    # quick-260917-x3j: the "Save as Stamp…" affordance — MainWindow captures
+    # the selected box (focus text + verbatim TextStyle.to_dict()) into the
+    # stamp store. The panel stays a pure follower: no canvas/store refs.
+    save_as_stamp_requested = Signal()
     # Plan 08-08 (D-13/D-14, UI-SPEC §38): the Inpaint override combo's commit
     # signal — carries the display text "Auto"/"Always"/"Never" (the "Mixed"
     # sentinel NEVER leaves the widget layer, Pitfall 7).
@@ -633,12 +637,23 @@ class InspectorPanel(QWidget):
         self.default_font_button.setText("Set as Default Font")
         self.default_font_button.setToolTip("Use this font for new boxes")
         self.default_font_button.clicked.connect(self._on_default_font_clicked)
+        # quick-260917-x3j: the "Save as Stamp…" affordance rides the same
+        # font row (the Set-as-Default QToolButton row precedent). A pure
+        # emitter — MainWindow owns the capture + persistence (the Inspector
+        # stays a follower with zero canvas/store references).
+        self.save_stamp_button = QToolButton()
+        self.save_stamp_button.setText("Save as Stamp…")
+        self.save_stamp_button.setToolTip(
+            "Save the selected box's text and style as a reusable stamp"
+        )
+        self.save_stamp_button.clicked.connect(self._on_save_stamp_clicked)
         font_row = QWidget()
         font_h = QHBoxLayout(font_row)
         font_h.setContentsMargins(0, 0, 0, 0)
         font_h.setSpacing(4)
         font_h.addWidget(self.font_combo, 1)
         font_h.addWidget(self.default_font_button)
+        font_h.addWidget(self.save_stamp_button)
         form.addRow("Font", font_row)
 
         # Style — a per-family QComboBox (Regular/Italic/Bold/Bold Italic as
@@ -2047,6 +2062,15 @@ class InspectorPanel(QWidget):
             if self.font_combo.findText(family) == -1:
                 return  # free-typed text is not a real family (T-07-18)
             self.default_font_requested.emit(family)
+
+    def _on_save_stamp_clicked(self) -> None:
+        """quick-260917-x3j: emit ``save_as_stamp_requested`` (pure emitter).
+
+        MainWindow performs the capture (focus text + verbatim
+        ``TextStyle.to_dict()`` of the selected box) and the persistence —
+        the panel owns neither a canvas reference nor the store.
+        """
+        self.save_as_stamp_requested.emit()
 
     def _emit_style_font_style_if_changed(self, name: str, on_style_font_style) -> None:
         if name == "Mixed":

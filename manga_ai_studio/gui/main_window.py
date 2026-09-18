@@ -92,6 +92,13 @@ from manga_ai_studio.core.mask_planes import (
     pack_binary,
     unpack_binary,
 )
+from manga_ai_studio.core.stamp_store import (  # quick-260917-x3j
+    STAMPS_FILENAME,
+    Stamp,
+    global_stamps_path,
+    load_stamps,
+    save_stamps,
+)
 from manga_ai_studio.core.text_style import TextStyle, default_style
 from manga_ai_studio.gui.canvas import EditorCanvas, validate_image_path
 from manga_ai_studio.gui.file_table import FileTable
@@ -109,6 +116,7 @@ from manga_ai_studio.gui.side_panel import (  # noqa: F401
     EditSection,
     SidePanel,
 )
+from manga_ai_studio.gui.stamps_panel import STAMP_MIME, StampsBody  # quick-260917-x3j
 from manga_ai_studio.gui.text_renderer import (
     current_focus_text,
     layout as renderer_layout,
@@ -396,6 +404,9 @@ class MainWindow(QMainWindow):
         # Plan 09-03: the Edit section binds the six image-op QActions built
         # by _build_menus — it must come after the menus exist.
         self._build_edit_section()
+        # quick-260917-x3j: the two stamp gallery sections (Global on top,
+        # Project below) append AFTER Edit — bottom of the right side bar.
+        self._build_stamps_sections()
         # Plan 09-01: the strip mirrors action_detect_text/action_inpaint, so
         # the central container (strip + canvas) is built AFTER the menus.
         self._build_central_widget()
@@ -550,6 +561,241 @@ class MainWindow(QMainWindow):
         self.section_edit.restore_expanded(
             self._read_side_panel_expanded("sidePanel/editExpanded")
         )
+
+    # ------------------------------------------------- stamp gallery (x3j)
+    def _build_stamps_sections(self) -> None:
+        """Append the panel's FIFTH+SIXTH sections: Global Stamps, Project
+        Stamps (quick-260917-x3j).
+
+        Call order = stacked order (SidePanel.add_section inserts before the
+        trailing stretch), so appending after Edit puts both sections at the
+        BOTTOM of the right side bar, Global on top (user-locked). Each
+        section carries its own QSettings key whose MISSING value inverts
+        the D-02 default: stamps sections boot COLLAPSED (user lock); a
+        STORED value keeps the tolerant parse (explicit user choices win).
+
+        The global store loads ONCE here (a missing/corrupt file renders an
+        empty section — load_stamps never raises); the project store starts
+        empty and rides the four session-swap seams via
+        :meth:`_reload_project_stamps`.
+        """
+        self.stamps_global_body = StampsBody()
+        self.stamps_project_body = StampsBody()
+        self.section_stamps_global = CollapsibleSection(
+            "Global Stamps",
+            self.stamps_global_body,
+            settings_key="sidePanel/stampsGlobalExpanded",
+            settings_provider=self._settings,
+        )
+        self.section_stamps_project = CollapsibleSection(
+            "Project Stamps",
+            self.stamps_project_body,
+            settings_key="sidePanel/stampsProjectExpanded",
+            settings_provider=self._settings,
+        )
+        self.side_panel.add_section(self.section_stamps_global)
+        self.side_panel.add_section(self.section_stamps_project)
+
+        # INVERTED collapse default (user lock): a MISSING key seeds
+        # COLLAPSED — the opposite of _read_side_panel_expanded's expanded
+        # fallback. A STORED value (any explicit user toggle) restores via
+        # the tolerant parse as usual.
+        for section in (self.section_stamps_global, self.section_stamps_project):
+            stored = self._settings().value(section.settings_key, None)
+            if stored is None:
+                section.restore_expanded(False)
+            else:
+                section.restore_expanded(
+                    self._read_side_panel_expanded(section.settings_key)
+                )
+
+        # Mutation wiring — MainWindow is the SINGLE persistence owner; the
+        # bodies only render + emit row intents. One slot pair per store
+        # (the store selection is bound at connect time, not via lambdas
+        # carrying state).
+        self.stamps_global_body.rename_requested.connect(
+            self._on_stamp_rename_global
+        )
+        self.stamps_global_body.delete_requested.connect(
+            self._on_stamp_delete_global
+        )
+        self.stamps_project_body.rename_requested.connect(
+            self._on_stamp_rename_project
+        )
+        self.stamps_project_body.delete_requested.connect(
+            self._on_stamp_delete_project
+        )
+
+        # Stores. Global: projected to plain dicts (s.to_dict()) so the GUI
+        # never holds Stamp dataclass instances as live state.
+        self._global_stamps: list[dict] = [
+            s.to_dict() for s in load_stamps(global_stamps_path())
+        ]
+        self.stamps_global_body.set_stamps(self._global_stamps)
+        self._project_stamps: list[dict] = []
+        self._project_stamps_path: Path | None = None
+        self._project_stamps_pending = False
+        self.stamps_project_body.set_stamps([])
+
+        # Inspector affordance -> the clipboard-style capture.
+        self.inspector_panel.save_as_stamp_requested.connect(
+            self._on_inspector_save_as_stamp
+        )
+
+    # --------------------------------------------- stamp mutation slots (x3j)
+    def _on_inspector_save_as_stamp(self) -> None:
+        """Capture the selected box into the GLOBAL store (clipboard-style).
+
+        A stamp is the box's focus text (translation preferred, else
+        recognized — ``current_focus_text``) + a verbatim
+        ``TextStyle.to_dict()`` projection. Box GEOMETRY is never captured.
+        Guards (each a transient status, NO dialog): no selected box; no
+        focus text (empty TEXT is rejected at save — the empty-name case
+        falls back to "Stamp N" instead).
+        """
+        item = self.canvas._selected_box()
+        if item is None:
+            self._show_transient_status(
+                "Select a box with text to save as a stamp."
+            )
+            return
+        pb = item.pagebox
+        text = current_focus_text(pb)
+        if not text.strip():
+            self._show_transient_status(
+                "Select a box with text to save as a stamp."
+            )
+            return
+        # Fresh projection — never the live dataclass state (aliasing rule).
+        style = (
+            pb.style.to_dict()
+            if pb.style is not None
+            else TextStyle().to_dict()
+        )
+
+        suggested = text.split()[0][:40] if text.split() else ""
+        name = suggested
+        try:
+            from PySide6.QtWidgets import QInputDialog
+
+            name, _ok = QInputDialog.getText(
+                self, "Save Stamp", "Stamp name:", text=suggested
+            )
+            name = (name or "").strip()
+        except Exception:  # pragma: no cover - headless/tests drive the slot
+            name = suggested
+        if not name:
+            name = f"Stamp {len(self._global_stamps) + 1}"
+
+        self._global_stamps.append({"name": name, "text": text, "style": style})
+        self.stamps_global_body.set_stamps(self._global_stamps)
+        self._persist_global_stamps()
+
+    def _on_stamp_rename_global(self, row: int) -> None:
+        self._stamp_rename(self._global_stamps, row, self.stamps_global_body)
+
+    def _on_stamp_delete_global(self, row: int) -> None:
+        self._stamp_delete(self._global_stamps, row, self.stamps_global_body)
+        self._persist_global_stamps()
+
+    def _on_stamp_rename_project(self, row: int) -> None:
+        self._stamp_rename(self._project_stamps, row, self.stamps_project_body)
+
+    def _on_stamp_delete_project(self, row: int) -> None:
+        self._stamp_delete(self._project_stamps, row, self.stamps_project_body)
+        self._persist_project_stamps()
+
+    def _stamp_rename(self, store: list[dict], row: int, body: StampsBody) -> None:
+        """Shared rename: QInputDialog prefilled with the current name.
+
+        Out-of-range rows are ignored (a stale row index can never crash
+        the window). No mutation -> no persistence write.
+        """
+        if not (0 <= row < len(store)):
+            return
+        current = str(store[row].get("name", ""))
+        try:
+            from PySide6.QtWidgets import QInputDialog
+
+            name, _ok = QInputDialog.getText(
+                self, "Rename Stamp", "Stamp name:", text=current
+            )
+        except Exception:  # pragma: no cover - headless/tests drive the slot
+            name = current
+        name = (name or "").strip()
+        if not name or name == current:
+            return
+        store[row]["name"] = name
+        body.set_stamps(store)
+
+    def _stamp_delete(self, store: list[dict], row: int, body: StampsBody) -> None:
+        """Shared delete: plain, no confirm — one menu click, cheap to
+        recreate. Out-of-range rows are ignored."""
+        if not (0 <= row < len(store)):
+            return
+        removed = store.pop(row)
+        body.set_stamps(store)
+        self._show_transient_status(f"Deleted stamp '{removed.get('name', '')}'.")
+
+    # ---------------------------------------------- stamp persistence (x3j)
+    def _persist_global_stamps(self) -> None:
+        """Write the GLOBAL library to ~/.manga_ai_studio/stamps.json.
+
+        ALWAYS saved — even with no project open (the global library is not
+        session-scoped). A save failure logs + degrades to a transient
+        status; it never crashes the window. This file extends the D-02
+        owned-files family: ONLY manifest.json, *.mas page containers, and
+        stamps.json are ever written by the app.
+        """
+        try:
+            save_stamps(
+                global_stamps_path(),
+                [Stamp.from_dict(d) for d in self._global_stamps],
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(f"Could not save global stamps: {exc}")
+            self._show_transient_status(f"Could not save stamps: {exc}")
+
+    def _persist_project_stamps(self) -> None:
+        """Write the PROJECT library to the sibling stamps.json.
+
+        With ``_project_dir`` set: written IMMEDIATELY (atomic — ~KB JSON,
+        NOT routed through the async save pipeline). Without one (the
+        project does not exist on disk yet): the write is DEFERRED —
+        ``_project_stamps_pending`` latches and
+        :meth:`_on_save_finished` flushes it once the project dir lands.
+        """
+        if self._project_dir is not None:
+            self._project_stamps_path = self._project_dir / STAMPS_FILENAME
+            try:
+                save_stamps(
+                    self._project_stamps_path,
+                    [Stamp.from_dict(d) for d in self._project_stamps],
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning(f"Could not save project stamps: {exc}")
+                self._show_transient_status(f"Could not save stamps: {exc}")
+        else:
+            self._project_stamps_pending = True
+
+    def _reload_project_stamps(self) -> None:
+        """RELOAD-OR-CLEAR the project store at a session-swap seam
+        (the quick-260826-1by discipline, stamps edition).
+
+        With ``_project_dir`` set (project open): load the sibling
+        stamps.json (missing/corrupt -> empty section, never a crash).
+        Without one: clear. The pending deferred-write flag always resets —
+        a pending flush for the OUTGOING session must never land on the
+        incoming one. Each of the four seams calls this as a one-liner
+        right where ``_project_dir`` is set/reset.
+        """
+        self._project_stamps_pending = False
+        if self._project_dir is not None:
+            path = self._project_dir / STAMPS_FILENAME
+            self._project_stamps = [s.to_dict() for s in load_stamps(path)]
+        else:
+            self._project_stamps = []
+        self.stamps_project_body.set_stamps(self._project_stamps)
 
     def _build_central_widget(self) -> None:
         """Wrap the canvas in a central container with the tools strip (09-01).
@@ -2223,6 +2469,9 @@ class MainWindow(QMainWindow):
         self._last_page_index = None
         self._project_dir = None
         self._project_name = None
+        # quick-260917-x3j: session swap — the OUTGOING project's stamps
+        # clear (no project dir on the incoming folder session).
+        self._reload_project_stamps()
         self.file_table.set_pages([imf.path for imf in ordered])
         self.file_table.select_path(ordered[0].path)
         first = ordered[0]
@@ -2278,6 +2527,9 @@ class MainWindow(QMainWindow):
         self._last_page_index = None
         self._project_dir = None
         self._project_name = None
+        # quick-260917-x3j: session swap — the OUTGOING project's stamps
+        # clear (a plain image/folder/drop session has no project library).
+        self._reload_project_stamps()
         self.file_table.set_pages([imf.path for imf in self.image_files])
         # Auto-select + load the first page (UI-SPEC: open folder shows page 1).
         if self.image_files:
@@ -3348,6 +3600,12 @@ class MainWindow(QMainWindow):
                 self.image_files[idx].dirty = False
         self._project_dir = ctx["project_dir"]
         self._project_name = name
+        # quick-260917-x3j: a stamp mutation deferred for want of a project
+        # dir flushes NOW — the sibling stamps.json lands beside the just-
+        # written manifest on this same save.
+        if self._project_stamps_pending:
+            self._project_stamps_pending = False
+            self._persist_project_stamps()
         self._add_recent_project(ctx["project_dir"])
         self._update_title()
         written = len(eligible_idx)
@@ -3909,6 +4167,9 @@ class MainWindow(QMainWindow):
         self._last_page_index = 0
         self._project_dir = manifest_path.parent
         self._project_name = data["name"]
+        # quick-260917-x3j: session swap — load the NEW project's sibling
+        # stamps.json (missing file -> empty section).
+        self._reload_project_stamps()
         for imf in self.image_files:
             imf.dirty = False
         self._update_title()
@@ -3956,6 +4217,9 @@ class MainWindow(QMainWindow):
         self._last_page_index = 0
         self._project_dir = None
         self._project_name = None
+        # quick-260917-x3j: session swap — a standalone .mas page has no
+        # project library; the OUTGOING project's stamps clear.
+        self._reload_project_stamps()
         for imf_ in self.image_files:
             imf_.dirty = False
         self._update_title()

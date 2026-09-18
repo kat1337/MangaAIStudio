@@ -188,13 +188,21 @@ def _stored(window, key: str):
 
 @pytest.mark.gui
 def test_first_run_all_sections_expanded(qtbot, tmp_path, monkeypatch) -> None:
-    """A fresh QSettings store (no sidePanel/* keys) boots ALL sections expanded."""
+    """A fresh QSettings store (no sidePanel/* keys) boots all sections
+    expanded — EXCEPT the two stamp galleries (quick-260917-x3j user lock:
+    Global/Project Stamps invert the default and boot COLLAPSED; covered by
+    test_gui_stamps_panel.test_stamps_sections_collapsed_by_default)."""
     ini = tmp_path / "settings.ini"
     monkeypatch.setattr(MainWindow, "_settings", _patched_settings(ini))
 
     window = _window(qtbot, tmp_path)
 
     for section in window.side_panel.sections:
+        if section.title in ("Global Stamps", "Project Stamps"):
+            assert section.body.isHidden(), (
+                f"{section.title} boots collapsed (the inverted default)"
+            )
+            continue
         assert not section.body.isHidden(), f"{section.title} should be expanded"
         assert section.header.isChecked()
 
