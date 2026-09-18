@@ -27,6 +27,7 @@ Security:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 from dataclasses import replace as _dataclass_replace
@@ -84,6 +85,7 @@ from manga_ai_studio.core.mask_planes import (
 from manga_ai_studio.core.text_style import TextStyle
 from manga_ai_studio.gui.box_item import BoxItem, CornerHandle, RotationHandle, origin_hue
 from manga_ai_studio.gui.inline_editor import InlineEditor
+from manga_ai_studio.gui.stamps_panel import STAMP_MIME  # quick-260917-x3j
 from manga_ai_studio.gui.text_renderer import _normalize_rotation, detected_text
 
 
@@ -341,6 +343,11 @@ class EditorCanvas(QGraphicsView):
         # mouse-press dispatch guard at the top of mousePressEvent is the
         # click-away commit mechanism (RESEARCH Pitfall 3).
         self._inline_editor = InlineEditor(self)
+
+        # quick-260917-x3j: the canvas is a stamp DROP TARGET — drag events
+        # arrive on a channel separate from QMouseEvent, so pan/hit-test and
+        # the Alt+drag create path are never invoked during a gallery drag.
+        self.setAcceptDrops(True)
 
         # Phase 3 box-interaction state. _resizing_box / _moving_box /
         # _creating_box are the press-time flags; _resize_corner tracks which
@@ -3467,6 +3474,149 @@ class EditorCanvas(QGraphicsView):
         self._refresh_empty_box_hint()
         self.set_pending_boxes_op_name(f"Pasted {n} box(es)")
         self.boxes_modified.emit(before)
+
+    # ------------------------------------------------ stamp drop target (x3j)
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        """Accept ONLY a stamp-MIME drag (quick-260917-x3j).
+
+        The view-level handlers receive the viewport's drag events (standard
+        QGraphicsView routing — the file_table.py accept-by-MIME shape).
+        Anything else is ignored: foreign drags (OS files, text) keep today's
+        no-op behavior.
+        """
+        if event.mimeData().hasFormat(STAMP_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        """Accept moves that carry the stamp MIME (mirrors dragEnterEvent)."""
+        if event.mimeData().hasFormat(STAMP_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        """Decode the stamp payload and create ONE pre-filled box.
+
+        Guards run FIRST, each -> ``event.ignore()`` + return: no page
+        loaded (``image_item.pixmap().isNull()`` — the
+        ``_window_with_real_image`` contract), the inline editor active
+        (the :1543 guard precedent), empty text, or a non-dict style. The
+        drop point maps through ``_scene_pos`` (QDragDropEvent carries
+        ``position()`` like mouse events); the creation itself rides
+        :meth:`create_stamp_box` so undo/Inspector sync are identical to a
+        paste.
+        """
+        if not event.mimeData().hasFormat(STAMP_MIME):
+            event.ignore()
+            return
+        try:
+            payload = json.loads(
+                bytes(event.mimeData().data(STAMP_MIME)).decode("utf-8")
+            )
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            event.ignore()
+            return
+        if not isinstance(payload, dict):
+            event.ignore()
+            return
+
+        text = str(payload.get("text", ""))
+        style_dict = payload.get("style")
+        name = str(payload.get("name", "stamp"))
+
+        # Guard (a): no page loaded.
+        if self.image_item.pixmap().isNull():
+            event.ignore()
+            return
+        # Guard (b): the inline editor is active — commit-first semantics
+        # belong to the editor, never a concurrent drop.
+        if self._inline_editor.is_active():
+            event.ignore()
+            return
+        # Guard (c): empty text / non-dict style.
+        if not text or not isinstance(style_dict, dict):
+            event.ignore()
+            return
+
+        pos = self._scene_pos(event)
+        self.create_stamp_box(pos, text, style_dict, op_name=f"Dropped stamp '{name}'")
+        event.acceptProposedAction()
+
+    def create_stamp_box(
+        self,
+        scene_pos: QPointF,
+        text: str,
+        style_dict: dict,
+        op_name: str = "Dropped stamp",
+    ) -> BoxItem | None:
+        """Create ONE USER box at ``scene_pos`` pre-filled with a stamp.
+
+        The ``_paste_boxes`` clone for a single box: CR-01 pre-snapshot,
+        fresh-box semantics (origin USER, bubble_no None, no mask/std-dev/
+        fill/override, edited=True), a 200x60 nominal rect clamped inside
+        the page, ``_register_box_item`` (the ONE construction path), sole
+        selection, and ONE ``boxes_modified`` emission with the BEFORE
+        snapshot — the box participates in BOXES undo exactly like a
+        user-drawn/pasted box (one Ctrl+Z removes it) and the Inspector
+        syncs for free via ``_on_boxes_modified``. The style is a FRESH
+        ``TextStyle.from_dict`` instance (a stamp can never alias a live
+        box style); box GEOMETRY is not part of a stamp — auto-fit governs
+        the visual size and the user resizes from the nominal rect.
+
+        Returns the new BoxItem, or ``None`` on a guard (empty text,
+        non-dict style, no page loaded) — a silent no-op either way.
+        """
+        if not text or not isinstance(style_dict, dict):
+            return None
+        if self.image_item.pixmap().isNull():
+            return None
+
+        before = self.boxes_snapshot()  # CR-01: BEFORE inserting
+        page = self.sceneRect()
+        page_w = page.width()
+        page_h = page.height()
+        w, h = 200, 60
+        x1 = int(scene_pos.x() - w / 2)
+        y1 = int(scene_pos.y() - h / 2)
+        if not page.isNull():
+            # Clamp the nominal rect inside the page (the _paste_boxes form).
+            x1 = int(min(max(x1, 0), max(0, page_w - w)))
+            y1 = int(min(max(y1, 0), max(0, page_h - h)))
+        pb = PageBox(
+            box=Box(x1, y1, x1 + w, y1 + h),
+            origin=USER,
+        )
+        # The stamp text rides BOTH slots: current_focus_text prefers the
+        # translation (text_renderer.py:294-314), so the text renders and a
+        # re-OCR overwrite behaves like a pasted box.
+        pb._ensure_payload()
+        pb.payload.text = text
+        pb.payload.translation = text
+        pb.edited = True
+        # FRESH style instance — never the caller-held dict's dataclass (and
+        # never a shared one across drops).
+        pb.style = TextStyle.from_dict(style_dict)
+        # Fresh-box semantics (identical to _paste_boxes).
+        pb.bubble_no = None
+        pb.manual_override = False
+        pb.mask = None
+        pb.std_dev = None
+        pb.fill_color = None
+        pb.inpaint_override = None
+
+        item = BoxItem(pb)
+        self._register_box_item(item)
+        self._clear_selection()
+        item.setSelected(True)
+        self._selection_order = [item]
+        self._primary_box = item
+        self._sync_handles_visibility()
+        self._refresh_empty_box_hint()
+        self.set_pending_boxes_op_name(op_name)
+        self.boxes_modified.emit(before)
+        return item
 
     def _advance_create(self, curr: QPointF) -> None:
         """Advance the amber-dashed create preview rect during the drag (§12e)."""
