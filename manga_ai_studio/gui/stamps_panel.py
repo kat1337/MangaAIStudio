@@ -1,10 +1,13 @@
 """StampsPanel — the SFX/text stamp gallery bodies (quick-260917-x3j Task 2).
 
-Two :class:`StampsBody` list widgets ride the side panel's bottom
+Two :class:`StampsBody` icon-grid widgets ride the side panel's bottom
 :class:`~manga_ai_studio.gui.side_panel.CollapsibleSection` pair (Global
-Stamps / Project Stamps, wired by MainWindow). Each row renders the stamp
-WYSIWYG through the REAL shared text renderer — ``layout()`` + ``paint()``
-(D-01, canvas ≡ bake ≡ thumbnail) — over a contrast-aware background.
+Stamps / Project Stamps, wired by MainWindow). Each grid tile renders the
+stamp WYSIWYG through the REAL shared text renderer — ``layout()`` +
+``paint()`` (D-01, canvas ≡ bake ≡ thumbnail) — over a contrast-aware
+background; the grid wraps horizontal-first at exactly four columns per
+row (user-locked 2026-09-18) with big square tiles so even a lone "♥"
+stays visible in the bar.
 
 Hard contracts:
 
@@ -27,7 +30,7 @@ import hashlib
 import json
 from collections import OrderedDict
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDrag,
@@ -55,6 +58,20 @@ _CONTRAST_FLIP_THRESHOLD = 2.0
 
 #: Thumbnail LRU cap (the text_renderer _tile_cache bounded-cache pattern).
 _THUMB_CACHE_MAX = 32
+
+#: Gallery grid geometry (user-locked 2026-09-18): the icons display at this
+#: square cell size — big enough to eyeball a lone "♥" or "Haa" in the bar —
+#: wrapping horizontal-first with EXACTLY four columns per row.
+THUMB_GRID_SIZE = 96
+#: Every thumbnail is RENDERED at this canonical square size (WYSIWYG, the
+#: shared renderer); the grid displays it scaled to :data:`THUMB_GRID_SIZE`,
+#: and the oversize render keeps the icon crisp on HiDPI / larger cells.
+THUMB_RENDER_SIZE = 128
+#: Columns per row in the gallery grid (horizontal-first wrapping).
+GRID_COLUMNS = 4
+#: Pixels reserved for the AsNeeded vertical scrollbar in the cell math, so
+#: four columns still fit exactly once the bar appears.
+_SCROLLBAR_ALLOWANCE = 20
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +182,7 @@ STAMP_THUMBNAILS = StampThumbnails()
 
 
 def render_stamp_thumbnail(
-    text: str, style_dict: dict, w: int = 220, h: int = 64
+    text: str, style_dict: dict, w: int = THUMB_RENDER_SIZE, h: int = THUMB_RENDER_SIZE
 ) -> QImage:
     """Render one stamp thumbnail WYSIWYG through the SHARED renderer.
 
@@ -173,7 +190,8 @@ def render_stamp_thumbnail(
     ``setClipRect`` at the image boundary (``paint`` never clips — the
     thumbnail boundary IS the clip), then ``layout(text, style, rect,
     vertical=style.vertical)`` + ``paint(...)`` with a FRESH
-    ``TextStyle.from_dict`` instance. The style renders AS-IS: auto-fit
+    ``TextStyle.from_dict`` instance. The layout rect is INSET a few px so
+    glyphs never touch the tile edge. The style renders AS-IS: auto-fit
     stamps shrink into the thumb; manual-size stamps overflow and clip
     (honest WYSIWYG — no special scaling). A missing font family falls
     back to Qt's default (never crashes). NEVER a QPainterPath glyph
@@ -189,10 +207,11 @@ def render_stamp_thumbnail(
         # OURS to install — overflow renders only inside the pixmap.
         painter.setClipRect(0, 0, w, h)
         style = TextStyle.from_dict(style_dict if isinstance(style_dict, dict) else {})
+        inset = max(4, min(w, h) // 16)
         result = layout(
             text,
             style,
-            _qt_rectf(0, 0, w, h),
+            _qt_rectf(inset, inset, w - 2 * inset, h - 2 * inset),
             vertical=bool(getattr(style, "vertical", False)),
         )
         paint(painter, result, style)
@@ -233,15 +252,77 @@ class StampsBody(QListWidget):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setDragEnabled(True)
         self.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        # Match the panel chrome: transparent over the section background.
+        # The user-locked gallery shape: a wrapping icon grid, filled
+        # horizontal-first, EXACTLY GRID_COLUMNS per row (see _reflow_grid).
+        # IconMode + LeftToRight + Wrapping gives the horizontal-first
+        # tile layout; Static movement keeps stamps fixed in the grid.
+        # (setDragEnabled must come AFTER the view-mode config — setViewMode
+        # resets the drag-enabled property.)
+        self.setViewMode(QListWidget.ViewMode.IconMode)
+        self.setFlow(QListWidget.Flow.LeftToRight)
+        self.setWrapping(True)
+        self.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.setMovement(QListWidget.Movement.Static)
+        self.setUniformItemSizes(True)
+        self.setDragEnabled(True)
+        self.setIconSize(QSize(THUMB_GRID_SIZE, THUMB_GRID_SIZE))
+        # Vertical bar AsNeeded; the cell math reserves a scrollbar allowance
+        # so the 4-columns contract survives the bar appearing. Horizontal is
+        # always off — rows wrap, they never scroll sideways.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Match the panel chrome: transparent over the section background;
+        # the grid cell (gridSize) owns all spacing — no per-item margins.
         self.setStyleSheet(
             "QListWidget { background: transparent; border: none; }"
-            "QListWidget::item { margin: 2px; }"
+            "QListWidget::item { margin: 0px; }"
         )
         self.customContextMenuRequested.connect(self._on_context_menu)
+        self.verticalScrollBar().rangeChanged.connect(
+            self._on_vscroll_range_changed
+        )
+        self._reflow_grid()
+
+    # ------------------------------------------------------------ grid shape
+    @staticmethod
+    def _cell_size_for(width: int) -> QSize:
+        """The grid cell for a usable row width — EXACTLY GRID_COLUMNS fit.
+
+        ``width`` is the row's usable pixel width (the caller subtracts the
+        scrollbar allowance). The cell is ``width // GRID_COLUMNS`` floored
+        at the tile size (a very narrow bar still shows four square tiles,
+        just clipped at the frame), plus a caption band under the tile.
+        """
+        cell_w = max(THUMB_GRID_SIZE, width // GRID_COLUMNS)
+        return QSize(cell_w, int(cell_w * 1.25))
+
+    def _reflow_grid(self) -> None:
+        """Re-apply the grid cell for the CURRENT width.
+
+        Before the widget is shown the viewport width is not yet laid out
+        (tests and construction), so the widget's own width is used; once
+        visible the viewport width is the truth (it already accounts for
+        the vertical scrollbar). A fixed allowance keeps exactly four
+        columns when the AsNeeded scrollbar appears.
+        """
+        raw_w = self.viewport().width() if self.isVisible() else self.width()
+        usable = max(
+            raw_w - _SCROLLBAR_ALLOWANCE,
+            THUMB_GRID_SIZE * GRID_COLUMNS,
+        )
+        self.setGridSize(self._cell_size_for(usable))
+
+    def _on_vscroll_range_changed(self, _min: int, _max: int) -> None:
+        self._reflow_grid()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        self._reflow_grid()
+        super().resizeEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self._reflow_grid()
+        super().showEvent(event)
 
     # ------------------------------------------------------------- population
     def set_stamps(self, stamps: list[dict]) -> None:
@@ -278,8 +359,8 @@ class StampsBody(QListWidget):
         exec'd in ONE local scope (a GC'd QMimeData mid-drag is a dead
         drag). Only Copy/Move intents start a drag — plain selection
         clicks never reach here. ``exec`` (the 6.x spelling; ``start`` is
-        removed) returns immediately in a headless/test environment with
-        no mouse button held.
+        removed) runs the NATIVE drag loop — on Windows it blocks until
+        the gesture ends (tests stub QDrag for exactly this reason).
         """
         if actions not in (
             Qt.DropAction.CopyAction,
@@ -297,7 +378,8 @@ class StampsBody(QListWidget):
 
         drag = QDrag(self)
         drag.setMimeData(make_stamp_mime_data(payload))
-        drag.setPixmap(item.icon().pixmap(48, 24))
+        # The dragged preview mirrors the grid tile (the icon, at icon size).
+        drag.setPixmap(item.icon().pixmap(self.iconSize()))
         drag.exec(Qt.DropAction.CopyAction)
 
     # ---------------------------------------------------------- context menu

@@ -41,6 +41,9 @@ from manga_ai_studio.gui.inspector_panel import InspectorPanel  # noqa: E402
 from manga_ai_studio.gui.main_window import MainWindow  # noqa: E402
 from manga_ai_studio.gui.stamps_panel import (  # noqa: E402
     STAMP_MIME,
+    GRID_COLUMNS,
+    THUMB_GRID_SIZE,
+    THUMB_RENDER_SIZE,
     StampsBody,
     StampThumbnails,
     render_stamp_thumbnail,
@@ -141,7 +144,7 @@ def test_thumb_background_ignores_alpha_channel(qapp) -> None:
 def test_render_thumbnail_non_null_argb_requested_size(qapp) -> None:
     img = render_stamp_thumbnail("BOOM!!", {"color": "#ff2222", "bold": True})
     assert not img.isNull()
-    assert (img.width(), img.height()) == (220, 64)
+    assert (img.width(), img.height()) == (THUMB_RENDER_SIZE, THUMB_RENDER_SIZE)
     assert img.format() == QImage.Format.Format_ARGB32
 
 
@@ -258,6 +261,45 @@ def test_stamps_body_rename_delete_signals_payload(qapp) -> None:
     body.rename_requested.emit(1)
     body.delete_requested.emit(2)
     assert rows == [1, 2]
+
+
+@pytest.mark.gui
+def test_stamps_body_icon_grid_shape(qapp) -> None:
+    """The user-locked gallery shape: IconMode + horizontal-first wrapping,
+    square tiles at the grid size, static movement, no horizontal scroll."""
+    body = StampsBody()
+    assert body.viewMode() == QListWidget.ViewMode.IconMode
+    assert body.flow() == QListWidget.Flow.LeftToRight
+    assert body.isWrapping()
+    assert body.movement() == QListWidget.Movement.Static
+    assert body.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    assert (body.iconSize().width(), body.iconSize().height()) == (
+        THUMB_GRID_SIZE,
+        THUMB_GRID_SIZE,
+    )
+    grid = body.gridSize()
+    assert grid.width() >= THUMB_GRID_SIZE
+    assert grid.height() > grid.width()  # square tile + caption band
+
+
+@pytest.mark.gui
+def test_stamps_body_reflow_keeps_exact_four_columns(qapp) -> None:
+    """_reflow_grid derives the cell from the current width (widget width
+    pre-show, viewport once visible) minus the scrollbar allowance, so the
+    row holds EXACTLY GRID_COLUMNS tiles — a resize re-flows but never
+    changes the columns-per-row contract, and a narrow bar floors at the
+    square tile size."""
+    body = StampsBody()
+    body.resize(720, 400)
+    body._reflow_grid()
+    expected_w = max(
+        THUMB_GRID_SIZE, (720 - 20) // GRID_COLUMNS
+    )
+    assert body.gridSize().width() == expected_w
+
+    body.resize(280, 400)  # narrow: the 4-tile minimum holds
+    body._reflow_grid()
+    assert body.gridSize().width() == THUMB_GRID_SIZE
 
 
 @pytest.mark.gui
