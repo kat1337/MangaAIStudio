@@ -743,3 +743,193 @@ def test_fill_only_worker_moved_box_still_fills(qtbot, tmp_path):
     assert tuple(result["image"][45, 35]) == (255, 255, 255)
     # Nothing at the ORIGINAL pre-move location.
     assert tuple(result["image"][10, 10]) == (200, 200, 200)
+
+
+# ---------------------------------------------------------------------------
+# quick-260920-wkm — inpaint finish must consume per-box fit data
+# (detect+clean -> draw a new mask -> inpaint re-processed the old region)
+# ---------------------------------------------------------------------------
+
+
+class _FakeStateBoxItem:
+    """``_FakeBoxItem`` extended for the wkm battery: ``current_box()`` feeds
+    ``canvas.boxes_snapshot()`` (the real BoxItem materializes a fresh Box
+    from the live rect) and ``set_inpaint_state`` records the border-state
+    strings ``refresh_box_inpaint_states`` pushes (the pen re-derivation)."""
+
+    def __init__(self, pagebox):
+        self.pagebox = pagebox
+        self.states: list[str] = []
+
+    def isSelected(self) -> bool:  # noqa: N802 - Qt naming
+        return False
+
+    def current_box(self):
+        return self.pagebox.box
+
+    def set_inpaint_state(self, state: str) -> None:
+        self.states.append(state)
+
+
+class _RecordingModel(_FakeModel):
+    """``_FakeModel`` that also keeps a detached copy of every mask it is
+    handed (so the test can prove the OLD box region never reaches LaMa)."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.masks: list[np.ndarray] = []
+
+    def inpaint(self, image_rgb, mask_binary):
+        self.masks.append(np.array(mask_binary, dtype=np.uint8, copy=True))
+        return super().inpaint(image_rgb, mask_binary)
+
+
+def _setup_inpaint_window(qtbot, tmp_path):
+    """A 60x40 page + one fit-carrying DETECTED box installed on the canvas.
+
+    The box (5,5)-(20,18) is post-clean state: std_dev 30 (above the 15
+    gate -> will_inpaint), a box-cropped all-content mask, a fill color —
+    exactly what a detect+clean leaves on every box.
+    """
+    window = _open_page_window(qtbot, tmp_path)
+    pb = _make_pb(5, 5, 20, 18, DETECTED, 30.0, None, (255, 255, 255))
+    item = _FakeStateBoxItem(pb)
+    window.canvas._box_items = [item]
+    # Mirror what inpaint() stamps at dispatch (the stale-result guard).
+    window._op_target_path = window.file_table.current_path()
+    window.refresh_box_inpaint_states()
+    return window, pb, item
+
+
+def _paint_stroke_rect(canvas, x0, y0, x1, y1) -> None:
+    """Simulate the user's new brush stroke through the canvas's OWN
+    stroke-commit mechanism (no Qt modal loops): fill the rect into the
+    manual plane, drop that plane's binary cache, recompose."""
+    from PySide6.QtCore import QPointF, QRectF
+    from PySide6.QtGui import QBrush, QPainter
+
+    from manga_ai_studio.core.mask_editor import MASK_PAINT_COLOR
+
+    painter = QPainter(canvas._mask_manual)
+    painter.fillRect(QRectF(QPointF(x0, y0), QPointF(x1, y1)), QBrush(MASK_PAINT_COLOR))
+    painter.end()
+    canvas._invalidate_plane_bin_cache("manual")
+    canvas.recompose_mask()
+
+
+def _assert_pixels_only_within(mask, x0, y0, x1, y1, pad=2, what="mask") -> None:
+    """Every nonzero pixel of ``mask`` lies inside the rect (padded for the
+    antialiased stroke edge); the mask is non-empty."""
+    ys, xs = np.nonzero(mask)
+    assert xs.size > 0, f"{what}: expected content, got none"
+    assert xs.min() >= x0 - pad and xs.max() <= x1 + pad, (
+        f"{what}: cols [{xs.min()}..{xs.max()}] escape [{x0 - pad}..{x1 + pad}]"
+    )
+    assert ys.min() >= y0 - pad and ys.max() <= y1 + pad, (
+        f"{what}: rows [{ys.min()}..{ys.max()}] escape [{y0 - pad}..{y1 + pad}]"
+    )
+
+
+@pytest.mark.gui
+def test_inpaint_finish_consumes_box_fits(qtbot, tmp_path):
+    """Finish-level: ``_on_inpaint_finished`` completes the CR-04 consumption
+    — after it runs, the LIVE pageboxes carry no fit data, the compose_*
+    family recomposes nothing from a fresh snapshot, no fill work is pending,
+    and the border pen re-derived to gate_skipped."""
+    from manga_ai_studio.core.detection_boxes import compose_auto_binary, compose_fill_specs
+
+    window, _pb, item = _setup_inpaint_window(qtbot, tmp_path)
+    assert item.states[-1] == "will_inpaint"  # fixture: fit live before C
+
+    image_rgb = window.canvas.get_image_numpy()
+    manual_bin = np.zeros(image_rgb.shape[:2], dtype=np.uint8)
+    erase_bin = np.zeros_like(manual_bin)
+    result = window._run_inpaint_task(
+        image_rgb, window.canvas.boxes_snapshot(), manual_bin, erase_bin,
+        (2048, 2048), Path("fake.pt"), _FakeModel(fill=77),
+    )
+    window._on_inpaint_finished(result)
+
+    snap = window.canvas.boxes_snapshot()
+    assert snap[0].mask is None
+    assert snap[0].std_dev is None
+    assert snap[0].fill_color is None
+    page_size = (image_rgb.shape[1], image_rgb.shape[0])
+    assert not np.any(compose_auto_binary(snap, 15.0, page_size))
+    assert compose_fill_specs(snap, 15.0) == []
+    assert window._has_pending_fill_work() is False
+    # The pens re-derived on the live item (grey dash = gate_skipped).
+    assert item.states[-1] == "gate_skipped"
+
+
+@pytest.mark.gui
+def test_second_inpaint_after_clean_targets_new_stroke_only(qtbot, tmp_path):
+    """THE reported bug, end-to-end: detect+clean (first C), then the user
+    draws a new mask stroke and hits C again. The second inpaint's mask must
+    be EXACTLY the new stroke — the already-inpainted box region must not be
+    recomposed from the stale per-box fits (pre-fix: inpaint_count 2, the
+    bbox unions the old box, and LaMa receives the old region)."""
+    window, _pb, _item = _setup_inpaint_window(qtbot, tmp_path)
+
+    # --- First inpaint (the detect+clean pass) ---
+    image_rgb = window.canvas.get_image_numpy()
+    manual_bin = np.zeros(image_rgb.shape[:2], dtype=np.uint8)
+    erase_bin = np.zeros_like(manual_bin)
+    result1 = window._run_inpaint_task(
+        image_rgb, window.canvas.boxes_snapshot(), manual_bin, erase_bin,
+        (2048, 2048), Path("fake.pt"), _FakeModel(fill=77),
+    )
+    assert result1["inpaint_count"] == 1  # the fitted box, pre-stroke
+    window._on_inpaint_finished(result1)
+
+    # --- The user's new stroke (cols 30..40, rows 25..35) ---
+    _paint_stroke_rect(window.canvas, 30, 25, 40, 35)
+    from manga_ai_studio.core.detection_boxes import compose_auto_binary
+    from manga_ai_studio.core.mask_editor import mask_to_numpy_binary
+
+    snap2 = window.canvas.boxes_snapshot()
+    assert not np.any(compose_auto_binary(snap2, 15.0, (60, 40))), (
+        "post-fix the consumed fits recompose NOTHING into the auto plane"
+    )
+
+    composed = mask_to_numpy_binary(window.canvas._mask_manual)
+    _assert_pixels_only_within(composed, 30, 25, 40, 35, what="manual plane")
+    manual2 = mask_to_numpy_binary(window.canvas._mask_manual).copy()
+    erase2 = np.zeros_like(manual2)
+    model2 = _RecordingModel(fill=123)
+    result2 = window._run_inpaint_task(
+        window.canvas.get_image_numpy(), snap2, manual2, erase2,
+        (2048, 2048), Path("fake.pt"), model2,
+    )
+
+    assert result2["inpaint_count"] == 1, (
+        f"second inpaint must count ONLY the manual stroke, got {result2['inpaint_count']}"
+    )
+    bx, by, bw, bh = result2["bbox"]
+    assert bx >= 28 and by >= 23 and bx + bw <= 42 and by + bh <= 37, (
+        f"bbox {result2['bbox']} unions the stale box region (pre-fix behavior)"
+    )
+    assert len(model2.masks) == 1
+    _assert_pixels_only_within(model2.masks[0], 30, 25, 40, 35, what="LaMa mask")
+
+
+@pytest.mark.gui
+def test_inpaint_finish_keeps_user_manual_strokes(qtbot, tmp_path):
+    """Fix-safety guard: the fit invalidation must NEVER re-clear the canvas
+    planes — consumption order is planes first (consume_mask_display), fits
+    immediately after. A stroke drawn after the finish survives intact."""
+    from manga_ai_studio.core.mask_editor import mask_to_numpy_binary
+
+    window, _pb, _item = _setup_inpaint_window(qtbot, tmp_path)
+    image_rgb = window.canvas.get_image_numpy()
+    result = window._run_inpaint_task(
+        image_rgb, window.canvas.boxes_snapshot(),
+        np.zeros(image_rgb.shape[:2], dtype=np.uint8),
+        np.zeros(image_rgb.shape[:2], dtype=np.uint8),
+        (2048, 2048), Path("fake.pt"), _FakeModel(fill=77),
+    )
+    window._on_inpaint_finished(result)
+
+    _paint_stroke_rect(window.canvas, 30, 25, 40, 35)
+    manual = mask_to_numpy_binary(window.canvas._mask_manual)
+    _assert_pixels_only_within(manual, 30, 25, 40, 35, what="manual plane")

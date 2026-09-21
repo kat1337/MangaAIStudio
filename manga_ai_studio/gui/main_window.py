@@ -78,6 +78,7 @@ from manga_ai_studio.core.detection_boxes import (
     compose_fill_specs,
     derive_page_mask_state,
     dilate_auto_mask,
+    invalidate_pagebox_fits,
 )
 from manga_ai_studio.core.history_manager import HistoryManager
 from manga_ai_studio.core.image_file import ImageFile
@@ -6430,6 +6431,21 @@ class MainWindow(QMainWindow):
         for item in self.canvas._box_items:
             item.set_inpaint_state(item.pagebox.inpaint_state(threshold))
 
+    def _consume_pagebox_fits(self) -> None:
+        """Consume the per-box inpaint fits on the LIVE pageboxes (quick-260920-wkm).
+
+        Mirrors :meth:`refresh_box_inpaint_states`'s cost class — O(boxes).
+        In-place mutation of the live PageBoxes follows the
+        ``derive_page_mask_state`` precedent; canvas planes are deliberately
+        NOT touched here (consumption order: planes at
+        ``consume_mask_display``, fits immediately after).
+        """
+        invalidated = invalidate_pagebox_fits(
+            [it.pagebox for it in self.canvas._box_items]
+        )
+        if invalidated:
+            self.refresh_box_inpaint_states()
+
     def _has_pending_fill_work(self) -> bool:
         """True iff any live box would route to the FILL plane (quick 260822-1yu).
 
@@ -7221,6 +7237,15 @@ class MainWindow(QMainWindow):
         # so no spurious mask-undo entry is pushed (the user's action was
         # "inpaint", not "paint a mask"; the CR-16 2-stack contract).
         self.canvas.consume_mask_display()
+
+        # quick-260920-wkm: complete the CR-04 consumption — the compose_*
+        # worker family reads per-box FIT data (mask/std_dev/fill_color), not
+        # the canvas planes, so plane consumption alone leaves the already-
+        # inpainted box region live for the next inpaint (the stale-mask bug:
+        # detect+clean -> draw a new mask -> inpaint re-processed the old
+        # region). Invalidate the fits on the LIVE pageboxes (same objects the
+        # D-11 flush and boxes_snapshot read) and re-derive the border pens.
+        self._consume_pagebox_fits()
 
         if self.history is not None and bbox is not None and original_patch_numpy is not None:
             # No bare except Exception: pass here (WR-05 closed at this site).
