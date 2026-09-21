@@ -508,6 +508,26 @@ def compose_fill_specs(
     return specs
 
 
+def invalidate_pagebox_fits(boxes: list[PageBox]) -> int:
+    """Consume per-box inpaint fit data (quick-260920-wkm).
+
+    Nulls ``mask`` / ``std_dev`` / ``fill_color`` on every box IN PLACE
+    (the derive_page_mask_state live-mutation precedent) so the compose_*
+    family and PageBox.inpaint_state derive "no fit data" via
+    _has_auto_mask_content. Deliberately does NOT touch box geometry,
+    payload, origin, or inpaint_override. Returns the number of boxes
+    that actually carried fit data.
+    """
+    invalidated = 0
+    for pb in boxes:
+        if pb.mask is not None:
+            invalidated += 1
+        pb.mask = None
+        pb.std_dev = None
+        pb.fill_color = None
+    return invalidated
+
+
 def dilate_auto_mask(raw_binary: np.ndarray, radius: int) -> np.ndarray:
     """The mask-only-mode path (D-03): dilate the FULL raw binary by radius.
 

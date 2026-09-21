@@ -552,3 +552,98 @@ def test_inpaint_state_resized_gate_skipped_moved_will_fill() -> None:
     agree with what C actually does) and keep will_fill for a pure move."""
     assert _resized_box(5.0).inpaint_state(15.0) == "gate_skipped"
     assert _pure_moved_box().inpaint_state(15.0) == "will_fill"
+
+
+# ===========================================================================
+# quick-260920-wkm — invalidate_pagebox_fits: consume per-box fit data
+# ===========================================================================
+
+
+def _fitted_box() -> PageBox:
+    """A fit-carrying DETECTED box: box-cropped mode-"1" mask (all content)
+    sized exactly to the box, honest std_dev 30 (above the 15 gate) and a
+    median fill color — the post-detect state of every cleaned box."""
+    pb = PageBox(
+        box=st.Box(5, 5, 20, 18),  # 15x13 at (5,5)
+        origin=DETECTED,
+        std_dev=30.0,
+        fill_color=(255, 255, 255),
+    )
+    pb.mask = Image.new("1", (15, 13), 1)
+    return pb
+
+
+@pytest.mark.unit
+def test_invalidate_pagebox_fits_clears_fit_fields_and_compose_consumers() -> None:
+    """quick-260920-wkm: the helper nulls mask/std_dev/fill_color IN PLACE so
+    the compose_* family and the single inpaint_state derivation go dark via
+    _has_auto_mask_content — the worker can no longer recompose the consumed
+    region — and the helper reports exactly the boxes that carried data."""
+    from manga_ai_studio.core.detection_boxes import (
+        compose_auto_binary,
+        compose_fill_binary,
+        compose_fill_specs,
+        invalidate_pagebox_fits,
+    )
+
+    pb = _fitted_box()
+    page_size = (40, 30)
+    # Fixture: the fit is LIVE before invalidation — auto composes content at
+    # the 15 gate (std 30 > 15), and the same stored mask feeds the fill
+    # family when the gate routes it there (threshold 35).
+    assert pb.inpaint_state(15.0) == "will_inpaint"
+    assert np.count_nonzero(compose_auto_binary([pb], 15.0, page_size)) > 0
+    assert len(compose_fill_specs([pb], 35.0)) == 1
+    assert np.count_nonzero(compose_fill_binary([pb], 35.0, page_size)) > 0
+
+    assert invalidate_pagebox_fits([pb]) == 1
+
+    # Post: fit fields nulled on the live object; every consumer derives
+    # "no fit data" through the one predicate.
+    assert pb.mask is None
+    assert pb.std_dev is None
+    assert pb.fill_color is None
+    assert pb.inpaint_state(15.0) == "gate_skipped"
+    assert np.count_nonzero(compose_auto_binary([pb], 15.0, page_size)) == 0
+    assert np.count_nonzero(compose_fill_binary([pb], 35.0, page_size)) == 0
+    assert compose_fill_specs([pb], 35.0) == []
+
+
+@pytest.mark.unit
+def test_invalidate_pagebox_fits_preserves_identity_payload_and_counts_fit_free() -> None:
+    """quick-260920-wkm: invalidation consumes FIT DATA only — box geometry,
+    payload text, and inpaint_override survive untouched; a fit-FREE neighbor
+    in the same list is left alone and is NOT counted (return 1, not 2)."""
+    from manga_ai_studio.core.detection_boxes import invalidate_pagebox_fits
+
+    fitted = _fitted_box()
+    fitted.inpaint_override = "always"  # user intent — must survive
+    payload = SimpleNamespace(text="bubble")
+    fitted.payload = payload
+    geometry_before = fitted.box.as_tuple
+
+    fit_free = PageBox(box=st.Box(30, 10, 40, 20), origin=DETECTED)  # never fitted
+    boxes = [fitted, fit_free]
+
+    assert invalidate_pagebox_fits(boxes) == 1  # counted fit carriers, not len(boxes)
+
+    # Identity payload preserved on the consumed box...
+    assert fitted.box.as_tuple == geometry_before
+    assert fitted.payload is payload and fitted.payload.text == "bubble"
+    assert fitted.inpaint_override == "always"
+    assert fitted.mask is None and fitted.std_dev is None
+    assert fitted.fill_color is None
+    # ...and the fit-free neighbor is left with no fit data either way
+    # (inert: a mask-less box derives gate_skipped regardless of std_dev).
+    assert fit_free.box.as_tuple == (30, 10, 40, 20)
+    assert fit_free.mask is None
+    assert fit_free.std_dev is None
+    assert fit_free.fill_color is None
+
+
+@pytest.mark.unit
+def test_invalidate_pagebox_fits_empty_list_returns_zero() -> None:
+    """quick-260920-wkm contract lock: an empty box list consumes nothing."""
+    from manga_ai_studio.core.detection_boxes import invalidate_pagebox_fits
+
+    assert invalidate_pagebox_fits([]) == 0
