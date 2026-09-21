@@ -5711,3 +5711,143 @@ def test_box_layer_lifecycle_clean_sweep_no_stale_refs(qtbot, tmp_path) -> None:
     ), "every scene wrapper must be Shiboken-valid after the lifecycle"
 
 
+# ===========================================================================
+# quick-260921-km2 Task 2 — choke-point routing pins + styled-box graveyard
+# lifetime contracts
+# ===========================================================================
+#
+# These are ROUTING/LIFETIME pins, not the regression gate (the set_content
+# prepareGeometryChange contract tests above are THE gate). GREEN is expected
+# to hold after Task 1; a failure here means a removal site bypasses the
+# choke point — fix the routing, never the test.
+
+
+@pytest.mark.gui
+def test_group_delete_routes_through_choke_point(qtbot, tmp_path) -> None:
+    """Site 2 pin: the multi-select Delete branch must call
+    ``_detach_and_retire`` EXACTLY once with exactly the selected items, and
+    the wrappers must land in the graveyard immediately after (deferred
+    release, not dropped)."""
+    window = _window_with_page(qtbot, tmp_path)
+    canvas = window.canvas
+    items = _seed_boxes_window(window, [Box(10, 20, 60, 60), Box(80, 20, 60, 60)])
+    for it in items:
+        it.setSelected(True)
+    QApplication.processEvents()
+
+    calls: list = []
+    original = canvas._detach_and_retire
+
+    def spy(items_arg: list) -> None:
+        calls.append(list(items_arg))
+        original(items_arg)
+
+    canvas._detach_and_retire = spy  # type: ignore[method-assign]
+    del_key = QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier
+    )
+    canvas.keyPressEvent(del_key)
+
+    assert calls == [list(items)], (
+        "the group-delete branch must route through _detach_and_retire "
+        f"exactly once with the selected items; spy saw {len(calls)} calls"
+    )
+    assert all(wr() is not None for wr in [weakref.ref(i) for i in items]), (
+        "the removed wrappers must be graveyard-held (alive) immediately "
+        "after the delete"
+    )
+
+
+@pytest.mark.gui
+def test_remove_box_routes_through_choke_point(qtbot, tmp_path) -> None:
+    """Sites 3+1 pin: ``_remove_box`` (single selected box via the real
+    Delete key) must call ``_detach_and_retire([item])`` once with graveyard
+    membership; ``set_boxes`` (layer rebuild) must route through it too."""
+    window = _window_with_page(qtbot, tmp_path)
+    canvas = window.canvas
+    items = _seed_boxes_window(window, [Box(10, 20, 60, 60), Box(150, 20, 60, 60)])
+    item = items[0]
+    item.setSelected(True)
+    QApplication.processEvents()
+
+    calls: list = []
+    original = canvas._detach_and_retire
+
+    def spy(items_arg: list) -> None:
+        calls.append(list(items_arg))
+        original(items_arg)
+
+    canvas._detach_and_retire = spy  # type: ignore[method-assign]
+
+    del_key = QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier
+    )
+    canvas.keyPressEvent(del_key)
+    assert calls == [[item]], (
+        "_remove_box must route through _detach_and_retire exactly once "
+        f"with [item]; spy saw {calls!r}"
+    )
+    assert weakref.ref(item)() is not None, (
+        "the removed wrapper must be graveyard-held (alive) immediately "
+        "after the delete"
+    )
+
+    # Site 1 pin: the set_boxes rebuild routes through the choke point.
+    calls.clear()
+    window._suppress_boxes_push = True
+    try:
+        canvas.set_boxes([PageBox(box=Box(200, 20, 60, 60), origin=USER)], [])
+    finally:
+        window._suppress_boxes_push = False
+    assert len(calls) == 1 and len(calls[0]) == 1, (
+        "set_boxes must route its removal through _detach_and_retire; "
+        f"spy saw {calls!r}"
+    )
+
+
+@pytest.mark.gui
+def test_styled_box_delete_undo_roundtrip_graveyard_contract(qtbot, tmp_path) -> None:
+    """Styled-box lifetime across the choke point (extends the 07-06 weakref
+    pattern): render -> POST-insertion style-commit re-render (the bbox-drift
+    precondition) -> real Delete -> the wrapper stays ALIVE through the
+    pending flush (graveyard), DEAD + drained after processEvents() — then
+    ONE undo restores the box with its committed style/text intact
+    (delete->undo round-trip through the choke point is lossless)."""
+    window = _window_with_page(qtbot, tmp_path)
+    canvas = window.canvas
+    items = _seed_boxes_window(window, [Box(10, 20, 80, 80)])
+    item = items[0]
+    item.pagebox.set_recognized_text("スタイル")
+    item.refresh_text_overlay()
+    assert item._text_overlay.pixmap() is not None  # the overlay renders
+    item.setSelected(True)
+    QApplication.processEvents()
+    # Commit a second style change so set_content re-renders POST-insertion.
+    item.pagebox.style = TextStyle(color="#ff0000")
+    item.refresh_text_overlay()
+    QApplication.processEvents()
+
+    wr = weakref.ref(item)
+    del items, item
+
+    del_key = QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier
+    )
+    canvas.keyPressEvent(del_key)
+    assert wr() is not None, (
+        "the deleted styled wrapper must stay ALIVE through the pending "
+        "update flush (graveyard holds through the flush)"
+    )
+    QApplication.processEvents()
+    assert wr() is None, "the graveyard must release the wrapper post-flush"
+    assert canvas._box_graveyard == [], "the graveyard must drain after the flush"
+
+    # ONE undo restores the box with its committed style + text intact.
+    window.on_undo()
+    QApplication.processEvents()
+    assert canvas.box_count() == 1
+    restored = canvas._box_items[0].pagebox
+    assert restored.payload.text == "スタイル"
+    assert restored.style.color == "#ff0000"
+
+
