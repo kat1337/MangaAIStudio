@@ -734,6 +734,17 @@ class TypesetOverlayItem(QGraphicsItem):
         renders per content change (retry with doubled margin) — content
         changes only, never per-mousemove (RC-1).
         """
+        # quick-260921-km2 (root fix): boundingRect derives from _pixmap, and
+        # ALL THREE _pixmap mutation sites below (:738 empty / :827 unrotated
+        # / :954 rotated) can move it arbitrarily (260826-09m measured
+        # render). Qt's contract: prepareGeometryChange() MUST precede any
+        # boundingRect change — it is the ONLY hook that re-syncs the scene's
+        # BSP index (insert/remove are rect-keyed). Without it a
+        # silently-drifted bbox leaves a stale BSP leaf that survives
+        # removeItem and dangles once the graveyard releases the wrapper
+        # (drawItems AV / hover SIGABRT). No-op before the item joins a
+        # scene (constructor-time renders).
+        self.prepareGeometryChange()
         if not text:
             self._pixmap = None
             self.layout_result = None

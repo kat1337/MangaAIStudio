@@ -2410,14 +2410,14 @@ class EditorCanvas(QGraphicsView):
             )
             if len(selected_items) > 1:
                 before = self.boxes_snapshot()
-                for it in selected_items:
-                    self._scene.removeItem(it)
-                    self._box_items.remove(it)
                 # Plan 07-06 (G-07-6): same graveyard retirement as the
                 # single-delete path — the group delete runs mid-event-loop
                 # with pending overlay updates; the wrapper release must be
                 # deferred past the flush (no drop-the-last-ref site remains).
-                self._retire_boxes(selected_items)
+                # quick-260921-km2: routed through the _detach_and_retire
+                # choke point — the group-delete branch previously left
+                # _group_move/_moving_box holding the retired wrappers (H2).
+                self._detach_and_retire(selected_items)
                 self._refresh_empty_box_hint()
                 self._pending_boxes_op_name = f"Deleted {len(selected_items)} boxes"
                 self._selection_order = []
@@ -2678,6 +2678,50 @@ class EditorCanvas(QGraphicsView):
         self._graveyard_pending = False
         self._box_graveyard.clear()
 
+    def _detach_and_retire(self, items: list) -> None:
+        """The ONE box-removal seam: index re-sync, detach, holder strip,
+        graveyard (quick-260921-km2).
+
+        Ordering is LOAD-BEARING:
+
+        1. ``prepareGeometryChange()`` per item WHILE STILL IN the scene —
+           it re-syncs the scene's BSP index under the rect Qt actually
+           recorded, so any silent boundingRect drift is purged BEFORE
+           removal (after ``removeItem`` it is a no-op). Belt-and-suspenders
+           behind the root fix in ``TypesetOverlayItem.set_content``.
+        2. ``removeItem`` — the item leaves the scene.
+        3. Strip the holder maps/lists of references to the removed items
+           (``_selection_order`` / ``_primary_box`` / ``_group_move`` /
+           ``_moving_box``) — a retired wrapper must never stay reachable
+           through interaction state (the H2 latent RuntimeError).
+           ``_box_items`` membership is dropped here too (the former inline
+           loops did it at every site).
+        4. ``_retire_boxes(items)`` — the graveyard (deferred release,
+           semantics unchanged).
+
+        NOT routed here: ``_clear_crop_dim`` — those are crop dim-overlay
+        QGraphicsRectItems, never BoxItems.
+        """
+        logger.debug(f"box_retire: n={len(items)}")
+        for item in items:
+            if item.scene() is not None:
+                item.prepareGeometryChange()
+        for item in items:
+            self._scene.removeItem(item)
+            if item in self._box_items:
+                self._box_items.remove(item)
+        self._selection_order = [
+            it for it in self._selection_order if it not in items
+        ]
+        self._primary_box = (
+            None if self._primary_box in items else self._primary_box
+        )
+        self._group_move = {
+            it: r for it, r in self._group_move.items() if it not in items
+        }
+        self._moving_box = None if self._moving_box in items else self._moving_box
+        self._retire_boxes(items)
+
     def set_boxes(
         self,
         user_pageboxes: list[PageBox],
@@ -2712,11 +2756,11 @@ class EditorCanvas(QGraphicsView):
         # last style commit still reference the overlay children; a
         # synchronous last-ref drop would delete the C++ items before the
         # flush and paint() would dispatch to freed objects (0xC0000409).
+        # quick-260921-km2: routed through the _detach_and_retire choke
+        # point (index re-sync while in-scene + holder strip).
         removed = self._box_items
         self._box_items = []
-        for item in removed:
-            self._scene.removeItem(item)
-        self._retire_boxes(removed)
+        self._detach_and_retire(removed)
         # Plan 07-02 (D-08): the layer rebuild resets the multi-select state.
         self._selection_order = []
         self._primary_box = None
@@ -3699,9 +3743,10 @@ class EditorCanvas(QGraphicsView):
         # CR-01 fix: capture the PRE-delete snapshot (with the box still present)
         # BEFORE removing — undo restores to this state, recovering the box.
         before = self.boxes_snapshot()
-        self._scene.removeItem(item)
-        self._box_items.remove(item)
-        self._retire_boxes([item])
+        # quick-260921-km2: routed through the _detach_and_retire choke
+        # point (index re-sync while in-scene + holder strip) — the inline
+        # remove/retire pair is gone.
+        self._detach_and_retire([item])
         self._refresh_empty_box_hint()
         # Plan 07-02: a removed box can no longer be the primary — promote the
         # last-selected remaining item (UI-SPEC §32) + re-assert handle

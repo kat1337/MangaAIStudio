@@ -5515,3 +5515,199 @@ def test_ctrl_click_under_paint_tool_emits_nothing(qtbot) -> None:
     canvas.mouseReleaseEvent(_release_at(canvas, 40, 40))
 
 
+# ===========================================================================
+# quick-260921-km2 Task 1 — prepareGeometryChange contract (THE regression
+# gate) + removal-seam holder hygiene
+# ===========================================================================
+#
+# Root cause (PLAN): TypesetOverlayItem.set_content mutated ``_pixmap`` at
+# three sites without prepareGeometryChange(), so the scene BSP index kept
+# stale leaves that dangle once the graveyard releases the removed wrapper
+# (drawItems AV / hover SIGABRT). The gate is a pure-Python call-ORDER
+# contract; NO test here paints after manual C++ teardown and none enters a
+# native modal loop (suite-safety law).
+
+
+def _overlay_with_prepare_recorder() -> tuple[TypesetOverlayItem, list]:
+    """A bare (sceneless) TypesetOverlayItem rendered once, with its
+    ``prepareGeometryChange`` wrapped by an INSTANCE-level recorder that
+    captures ``_pixmap`` at each call — the call-ORDER probe (call order,
+    not index state; sceneless keeps the assertion independent of the BSP)."""
+    item = TypesetOverlayItem(None)
+    item.set_content("FIRST", TextStyle(), QRectF(20, 20, 220, 120))
+    assert item.pixmap() is not None
+    calls: list = []
+    original = item.prepareGeometryChange
+
+    def recorder() -> None:
+        calls.append(item._pixmap)
+        original()
+
+    item.prepareGeometryChange = recorder  # type: ignore[method-assign]
+    return item, calls
+
+
+@pytest.mark.gui
+def test_set_content_calls_prepare_geometry_change_before_pixmap_mutation_empty_text(qtbot) -> None:
+    """THE regression gate (empty-text path, box_item.py:738): set_content
+    must call prepareGeometryChange() EXACTLY once, BEFORE the
+    ``_pixmap = None`` mutation (Qt contract: the hook MUST precede any
+    boundingRect change — it is the only BSP-index re-sync). Pre-fix the
+    recorder never fires (RED)."""
+    item, calls = _overlay_with_prepare_recorder()
+    item.set_content("", TextStyle(), QRectF(20, 20, 220, 120))
+    assert len(calls) == 1, (
+        "set_content must invoke prepareGeometryChange exactly once per "
+        f"call, BEFORE the _pixmap mutation; recorder saw {len(calls)} calls"
+    )
+    assert calls[0] is not None, (
+        "prepareGeometryChange must fire BEFORE the empty-text path nulls "
+        "_pixmap (the recorder captured None — it fired too late or never)"
+    )
+    assert item.pixmap() is None  # behavior unchanged: empty text clears
+
+
+@pytest.mark.gui
+def test_set_content_calls_prepare_geometry_change_before_pixmap_mutation_rendered(qtbot) -> None:
+    """THE regression gate (render paths — covers BOTH :827 unrotated and
+    :954 rotated via _render_rotated in one contract): set_content must call
+    prepareGeometryChange() BEFORE installing the new ``_pixmap`` on each
+    path. Pre-fix the recorder never fires on either leg (RED)."""
+    item, calls = _overlay_with_prepare_recorder()
+    # Unrotated path (:827).
+    item.set_content("SECOND", TextStyle(), QRectF(20, 20, 220, 120))
+    assert len(calls) >= 1
+    assert calls[0] is not None, (
+        "prepareGeometryChange must fire BEFORE the new _pixmap is installed "
+        "(unrotated path)"
+    )
+    assert item.pixmap() is not None
+    # Rotated path (:954, _render_rotated).
+    n_before = len(calls)
+    item.set_content(
+        "THIRD", TextStyle(rotation_deg=15.0), QRectF(20, 20, 220, 120)
+    )
+    assert len(calls) > n_before
+    assert calls[n_before] is not None, (
+        "prepareGeometryChange must fire BEFORE the rotated render installs "
+        "its _pixmap"
+    )
+    assert item.pixmap() is not None
+
+
+@pytest.mark.gui
+def test_group_delete_clears_group_move_and_moving_box_holders(qtbot, tmp_path) -> None:
+    """H2 (state assertions only): the group-delete branch must clear
+    ``_group_move`` and ``_moving_box`` alongside ``_selection_order`` /
+    ``_primary_box`` — pre-fix the retired wrappers leak through the move
+    pair (RuntimeError class). Graveyard contract: the wrappers stay ALIVE
+    until the next event-loop iteration (deferred release, never a
+    synchronous drop), then drain DEAD."""
+    window = _window_with_page(qtbot, tmp_path)
+    canvas = window.canvas
+    items = _seed_boxes_window(
+        window,
+        [Box(10, 20, 60, 60), Box(80, 20, 60, 60), Box(150, 20, 60, 60)],
+    )
+    for it in items:
+        it.setSelected(True)
+    QApplication.processEvents()
+    # Populate the move state exactly the way _select_and_begin_move does.
+    canvas._group_move = {it: it.rect() for it in items}
+    canvas._moving_box = items[0]
+
+    del_key = QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier
+    )
+    canvas.keyPressEvent(del_key)
+
+    assert canvas._group_move == {}
+    assert canvas._moving_box is None
+    assert canvas._selection_order == []
+    assert canvas._primary_box is None
+    wrs = [weakref.ref(it) for it in items]
+    assert all(wr() is not None for wr in wrs), (
+        "retired wrappers must stay ALIVE through the pending update flush "
+        "(graveyard contract — deferred release, never a synchronous drop)"
+    )
+    # App lifetime: drop EVERY wrapper ref (the holders are stripped, the
+    # canvas list no longer holds them) so the graveyard release can free.
+    # ``it`` is the selection loop's leaked last-iteration binding.
+    del items, it
+    QApplication.processEvents()
+    assert all(wr() is None for wr in wrs), (
+        "the graveyard must release the removed wrappers post-flush"
+    )
+
+
+@pytest.mark.gui
+def test_remove_box_clears_group_move_and_moving_box_holders(qtbot, tmp_path) -> None:
+    """H2 (single-delete site): ``_remove_box`` must strip the same four
+    holders (pre-fix ``_group_move``/``_moving_box`` keep the retired
+    wrapper alive and stale). Weakref alive-until-processEvents (graveyard)."""
+    window = _window_with_page(qtbot, tmp_path)
+    canvas = window.canvas
+    items = _seed_boxes_window(window, [Box(10, 20, 60, 60), Box(80, 20, 60, 60)])
+    item = items[0]
+    canvas._group_move = {item: item.rect()}
+    canvas._moving_box = item
+
+    canvas._remove_box(item)
+
+    assert canvas._group_move == {}
+    assert canvas._moving_box is None
+    assert canvas._selection_order == []
+    assert canvas._primary_box is None
+    wr = weakref.ref(item)
+    assert wr() is not None, (
+        "the retired wrapper must stay ALIVE through the pending flush "
+        "(graveyard contract)"
+    )
+    # App lifetime: drop EVERY wrapper ref before the flush.
+    del items, item
+    QApplication.processEvents()
+    assert wr() is None, "the graveyard must release the wrapper post-flush"
+
+
+@pytest.mark.gui
+def test_box_layer_lifecycle_clean_sweep_no_stale_refs(qtbot, tmp_path) -> None:
+    """Clean-lifecycle sweep (RESEARCH test 4): a styled DETECTED box ->
+    overlay render -> style-commit re-render (the bbox-drift precondition) ->
+    real Delete key -> the graveyard DRAINS and EVERY remaining scene wrapper
+    is Shiboken-valid. GREEN PRE-FIX BY DESIGN — this pins the clean
+    end-state so a future ordering regression in the choke point shows up as
+    wrappers leaking or graveyard non-drain. LIFETIME state only: no
+    painting, no probing after manual C++ teardown (suite-safety law)."""
+    from PySide6 import Shiboken
+
+    window = _window_with_page(qtbot, tmp_path)
+    canvas = window.canvas
+    window._suppress_boxes_push = True
+    try:
+        canvas.set_boxes([], [_pagebox_with_text(recognized="スイープ")])
+    finally:
+        window._suppress_boxes_push = False
+    item = canvas._box_items[0]
+    item.refresh_text_overlay()
+    assert item._text_overlay.pixmap() is not None  # the overlay renders
+    item.setSelected(True)
+    QApplication.processEvents()
+    # Style commit re-render (set_content POST-insertion — the drift
+    # precondition).
+    item.pagebox.style = TextStyle(color="#ff0000")
+    item.refresh_text_overlay()
+    QApplication.processEvents()
+
+    del_key = QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier
+    )
+    canvas.keyPressEvent(del_key)
+    QApplication.processEvents()
+
+    assert canvas._box_graveyard == [], "the graveyard must drain after the flush"
+    assert canvas.box_count() == 0
+    assert all(
+        Shiboken.isValid(it) for it in canvas._scene.items()
+    ), "every scene wrapper must be Shiboken-valid after the lifecycle"
+
+
