@@ -874,20 +874,23 @@ def test_denoise_inpaint_region_interior_matches_whole_image_denoise() -> None:
     out, bbox = image_ops.denoise_inpaint_region(page, mask, filter_strength=10)
     assert bbox is not None
 
-    whole = np.asarray(
-        _pc_image_ops.denoise(
-            Image.fromarray(page), False, 10, 10, 7, 21
-        )
-    )
-    # Core = grown-mask interior minus a 15 px cv2-border ring.
+    # The plan contract: the region result matches denoise_page output (the
+    # grayscale dispatch parity makes them the same single-plane kernel).
+    whole = image_ops.denoise_page(page, 10)
+
+    # Comparison core = the grown mask eroded past its edge-fade ring
+    # (alpha < 255 there blends the ORIGINAL back in by design) and kept
+    # >= 15 px from the denoised crop's border (the cv2 edge-window effect).
     grown = np.asarray(
         _pc_image_ops.grow_mask(Image.fromarray(mask, "L"), 5)
     ).astype(bool)
-    from manga_ai_studio.core.image_ops import _DENOISE_BORDER_GUARD
+    from scipy.ndimage import binary_erosion
 
-    core = np.zeros_like(grown)
-    core[15:-15, 15:-15] = True
-    core &= grown
+    core = binary_erosion(grown, iterations=4)
+    core[:15, :] = False
+    core[-15:, :] = False
+    core[:, :15] = False
+    core[:, -15:] = False
 
     assert int(core.sum()) > 500, "comparison core must be non-trivial"
     assert np.array_equal(whole[core], out[core]), (

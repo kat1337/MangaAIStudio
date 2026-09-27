@@ -51,6 +51,8 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image
 
+import panelcleaner.image_ops as _pc_image_ops
+
 from manga_ai_studio.core.box_model import PageBox
 from panelcleaner.comic_text_detector.utils.textblock import TextBlock
 from panelcleaner.structures import Box
@@ -594,3 +596,209 @@ def curves_page(
         if pts:
             out[..., idx] = curve_lut(pts)[out[..., idx]]
     return out.copy()
+
+
+# ---------------------------------------------------------------------------
+# Denoise (quick-260927-gde) — fastNlMeans via the vendored panelcleaner ops
+# ---------------------------------------------------------------------------
+
+# Search-window-sized crop border ring excluded by the interior-match test:
+# fastNlMeans' border windows truncate against a crop edge (Pitfall 6), so
+# pixels within ~search_window_size of the denoised crop's edge carry
+# different neighborhood statistics than a whole-image run. The >=
+# search_window padding on the region crop confines that divergence to this
+# ring; the mask core beyond it is byte-exact.
+_DENOISE_BORDER_GUARD = 15
+
+
+def _denoise_entry(image_rgb: np.ndarray) -> np.ndarray:
+    """Normalize any page-like array to a contiguous uint8 (H, W, 3) entry.
+
+    cv2's fastNlMeans raises on float32/float64 input (Pitfall 1); PIL
+    round-trips prefer contiguous buffers. Accepts float pages in [0, 255]
+    (rounding on the cast, matching PIL's fromarray clamp semantics closely
+    enough for a denoise op). Raises ValueError on anything that is not
+    (H, W, 3).
+    """
+    arr = np.asarray(image_rgb)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("expected (H,W,3) RGB page")
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _page_is_grayscale(arr: np.ndarray) -> bool:
+    """True when the page's channel spread is <= 1 everywhere — the
+    grayscale auto-dispatch condition (RESEARCH §1/§3): such a page carries
+    no chroma, so the single-plane "L" denoise + restack is byte-faithful
+    AND ~2-5x faster than the 3-plane variant."""
+    return bool(
+        np.max(
+            np.maximum(
+                np.abs(arr[..., 0].astype(np.int16) - arr[..., 1].astype(np.int16)),
+                np.maximum(
+                    np.abs(arr[..., 0].astype(np.int16) - arr[..., 2].astype(np.int16)),
+                    np.abs(arr[..., 1].astype(np.int16) - arr[..., 2].astype(np.int16)),
+                ),
+            )
+        )
+        <= 1
+    )
+
+
+def denoise_page(
+    image_rgb: np.ndarray,
+    strength: int,
+    color_filter_strength: int | None = None,
+    template_window_size: int = 7,
+    search_window_size: int = 21,
+) -> np.ndarray:
+    """Whole-image fastNlMeans denoise — the global Denoise tool's math
+    (quick-260927-gde D-3/D-4).
+
+    POSITIONAL CONTRACT: the signature is exactly ``(image_rgb, strength,
+    color_filter_strength=None, template_window_size=7,
+    search_window_size=21)`` — the GUI splats
+    ``denoise_page(base, *dialog.result_values)`` where ``result_values =
+    (strength, color_strength, template_window, search_window)``.
+
+    ``color_filter_strength=None`` (the default) keeps the upstream h =
+    h_color = strength coupling; an explicit value denoises chroma
+    independently on the colored path (grayscale pages have no chroma — the
+    parameter is unused there). Grayscale pages (max channel delta <= 1)
+    auto-dispatch to the vendored single-plane denoise and restack to
+    (H, W, 3) (the canvas contract — Pitfall 3); anything else takes the
+    color-preserving CIELAB variant. NO BGR flip anywhere (Pitfall 2). All
+    cv2 work is delegated to ``panelcleaner.image_ops.denoise``. Returns a
+    NEW array; the input is never mutated (Pitfall 2). ``strength == 0``
+    short-circuits to an unchanged ``.copy()``.
+    """
+    arr = _denoise_entry(image_rgb)
+    strength = max(0, int(strength))
+    if strength == 0:
+        return arr.copy()
+
+    h_img, w_img = arr.shape[:2]
+    if _page_is_grayscale(arr):
+        pil_l = Image.fromarray(arr[..., 0], "L")
+        denoised = _pc_image_ops.denoise(
+            pil_l,
+            False,
+            strength,
+            strength,
+            template_window_size,
+            search_window_size,
+        )
+        plane = np.asarray(denoised, dtype=np.uint8)
+        return np.ascontiguousarray(np.stack([plane, plane, plane], axis=-1))
+    color_h = strength if color_filter_strength is None else int(color_filter_strength)
+    denoised = _pc_image_ops.denoise(
+        Image.fromarray(arr, "RGB"),
+        True,
+        strength,
+        color_h,
+        template_window_size,
+        search_window_size,
+    )
+    out = np.asarray(denoised, dtype=np.uint8)
+    assert out.shape == (h_img, w_img, 3)
+    return np.ascontiguousarray(out)
+
+
+def denoise_inpaint_region(
+    image_rgb: np.ndarray,
+    inpaint_binary: np.ndarray,
+    filter_strength: int = 10,
+    color_filter_strength: int = 10,
+    colored_images: bool = False,
+    outline_size: int = 5,
+    fade_radius: int = 1,
+    template_window_size: int = 7,
+    search_window_size: int = 21,
+) -> tuple[np.ndarray, tuple[int, int, int, int] | None]:
+    """Denoise ONLY the just-inpainted regions of a page (quick-260927-gde
+    D-1): grow the composite inpaint binary by ``outline_size``, fade its
+    edges by ``fade_radius`` (the faded "L" mask IS the blend — never
+    binarized, Pitfall 7), denoise the >= search_window-padded crop (Pitfall
+    6 — border windows truncate otherwise), and paste back through the
+    float alpha. The adapted upstream ``denoise_page`` flow (RESEARCH §4)
+    with every cv2 step delegated to ``panelcleaner.image_ops``.
+
+    Empty-mask guard: an all-zero ``inpaint_binary`` returns
+    ``(arr.copy(), None)`` — fill-only / no-LaMa runs are byte-identical
+    no-ops (Pitfall 11). Inputs are NEVER mutated (the worker/result
+    boundary); the caller receives a fresh page array plus the denoised
+    region's ``(x, y, w, h)`` bbox (or ``None`` for the no-op).
+    """
+    arr = _denoise_entry(image_rgb)
+    mask = np.ascontiguousarray(inpaint_binary, dtype=np.uint8)
+    if mask.ndim != 2 or mask.shape != arr.shape[:2]:
+        raise ValueError("inpaint_binary must be (H, W) matching the page")
+    if not bool(np.any(mask)):
+        return arr.copy(), None
+
+    filter_strength = max(0, int(filter_strength))
+    if filter_strength == 0:
+        return arr.copy(), None
+
+    h_img, w_img = arr.shape[:2]
+
+    # Grow + fade — the faded "L" mask is the float blend, never binarized.
+    grown = _pc_image_ops.grow_mask(Image.fromarray(mask, "L"), int(outline_size))
+    alpha = np.asarray(_pc_image_ops.fade_mask_edges(grown, int(fade_radius)), dtype=np.uint8)
+
+    # Region bbox from the faded alpha, padded by the search window and
+    # clipped to the page (Pitfall 6). Computed HERE — compute_mask_bbox
+    # lives in the GUI file and is deliberately not imported (core purity).
+    ys, xs = np.nonzero(alpha > 0)
+    y1, y2 = int(ys.min()), int(ys.max()) + 1
+    x1, x2 = int(xs.min()), int(xs.max()) + 1
+    pad = max(0, int(search_window_size))
+    cy1 = max(0, y1 - pad)
+    cy2 = min(h_img, y2 + pad)
+    cx1 = max(0, x1 - pad)
+    cx2 = min(w_img, x2 + pad)
+
+    crop = arr[cy1:cy2, cx1:cx2]
+    if _page_is_grayscale(arr):
+        # Grayscale pages carry no chroma: the single-plane "L" denoise +
+        # restack (the ~2-5x fast path, RESEARCH §1/§3). The colored=False
+        # 3-plane call cv2 runs otherwise produces a DIFFERENT kernel
+        # aggregation than the 1-plane one, so this dispatch must match
+        # denoise_page's to keep the region and whole-image results
+        # consistent (the interior-match pin depends on it).
+        pil_l = Image.fromarray(crop[..., 0], "L")
+        den_arr = np.asarray(
+            _pc_image_ops.denoise(
+                pil_l,
+                False,
+                filter_strength,
+                filter_strength,
+                int(template_window_size),
+                int(search_window_size),
+            ),
+            dtype=np.uint8,
+        )[..., None]
+        den_arr = np.ascontiguousarray(
+            np.repeat(den_arr, 3, axis=-1)
+        )
+    else:
+        denoised_crop = _pc_image_ops.denoise(
+            Image.fromarray(crop, "RGB"),
+            bool(colored_images),
+            filter_strength,
+            int(color_filter_strength),
+            int(template_window_size),
+            int(search_window_size),
+        )
+        den_arr = np.asarray(denoised_crop, dtype=np.uint8)
+
+    # Masked paste-back in float, blended through the faded alpha.
+    a = alpha[cy1:cy2, cx1:cx2].astype(np.float64) / 255.0
+    blended = np.round(
+        den_arr.astype(np.float64) * a[..., None]
+        + crop.astype(np.float64) * (1.0 - a[..., None])
+    ).astype(np.uint8)
+
+    out = arr.copy()
+    out[cy1:cy2, cx1:cx2] = blended
+    return out, (int(cx1), int(cy1), int(cx2 - cx1), int(cy2 - cy1))
