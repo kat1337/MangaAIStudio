@@ -55,15 +55,21 @@ Two features in Manga AI Studio (C:\Src\Manga AI Studio):
   main_window.py `_on_curves` pattern, dialog in gui/curves_dialog.py
   pattern).
 
-### D-4: Parameter surface (DEFERRED — Claude's discretion after research)
-- User: "research first, i need a good idea of the model before committing to
-  this question." Research phase must explain the fastNlMeans parameter model
-  (filter_strength, color_filter_strength, h_luminance/color splitting,
-  template/search window sizes), what Panel Cleaner exposes (denoise_level,
-  color_denoise_level) and recommend a UI parameter surface for BOTH the
-  global tool dialog AND how much the post-inpaint path should expose (likely
-  none — it should reuse profile values). Planner proposes; user ratifies
-  before execution only if it diverges from a single Strength-style control.
+### D-4: Parameter surface (RATIFIED after research — locked)
+- **Global denoise tool dialog: expose the FULL fastNlMeans surface**, all
+  with Panel Cleaner/vendored defaults: Strength (h, default 10), Color
+  strength (h_color, default 10), Template window (default 7), Search window
+  (default 21). User: "let's surface all parameters with the same default
+  values." Grayscale→single-plane fast path stays automatic (not a user
+  knob). Research §1/§3 constraints apply: search window is the cost axis
+  (tooltip it), preview debounced + downscaled, full-res apply.
+- **Post-inpaint toggle default: ENABLED** (matches vendored
+  `denoising_enabled=True` and upstream behavior; the toggle exists mainly to
+  turn it off).
+- **Detection settings row: checkbox ONLY** — no strength spin. The
+  post-inpaint path reads `profile.denoiser.filter_strength` /
+  `color_filter_strength` etc. (INI-editable), per user: "no, let's stick to
+  the defaults."
 
 ### Claude's Discretion
 - Exact widget internals of the toggle row (checkbox + optional strength
