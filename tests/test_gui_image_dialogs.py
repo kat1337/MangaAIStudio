@@ -231,3 +231,150 @@ def test_resize_apply_end_to_end(qtbot, tmp_path, monkeypatch) -> None:
     assert "Resized to 30 \u00d7 20." in window.status_bar_left.text()
     # Show Original re-baselines to the post-resize image (D-14).
     assert np.array_equal(window.canvas._original_image_numpy, now)
+
+
+# ===========================================================================
+# quick-260927-gde — the global Denoise tool (_on_denoise handler)
+# ===========================================================================
+
+
+def _fake_denoise_exec(values: tuple):
+    """A DenoiseDialog.exec replacement: stores fixed result_values +
+    accepts (the ResizeDialog _fake_exec pattern)."""
+
+    def _exec(dlg):
+        dlg.result_values = values
+        return QDialog.DialogCode.Accepted
+
+    return _exec
+
+
+@pytest.mark.gui
+def test_on_denoise_apply_pushes_one_image_only_entry(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Apply commits ONE image-only geometry-free entry (the _on_curves
+    contract): mask/boxes untouched, geometry_altered NOT set, the
+    'Denoise applied.' flash, and the post-op D-14 re-baseline."""
+    from manga_ai_studio.gui.denoise_dialog import DenoiseDialog
+
+    window = _window_with_page(qtbot, tmp_path)
+    pre = window.canvas.get_image_numpy().copy()
+    mask_bin, _box = _seed_mask_and_box(window)
+
+    monkeypatch.setattr(
+        DenoiseDialog, "exec", _fake_denoise_exec((10, 10, 7, 21))
+    )
+    window._on_denoise()
+    QApplication.processEvents()
+
+    now = window.canvas.get_image_numpy()
+    # The page really changed (a flat color page denoises almost to itself,
+    # so assert the undo record + flash carry the change instead).
+    assert now.shape == pre.shape
+    # Geometry-free: mask + boxes untouched.
+    assert np.array_equal(mask_to_numpy_binary(window.canvas.get_mask()), mask_bin)
+    assert window.canvas.boxes_snapshot()[0].box.as_tuple == (30, 10, 50, 20)
+    # ONE image-only entry.
+    assert len(window.history._image_undo) == 1
+    assert len(window.history._mask_undo) == 0
+    assert len(window.history._boxes_undo) == 0
+    assert window.image_files[0].geometry_altered is False
+    assert "Denoise applied." in window.status_bar_left.text()
+    # Show Original re-baselines to the post-op image (D-14).
+    assert np.array_equal(window.canvas._original_image_numpy, now)
+
+    # ONE Ctrl+Z restores the pre-dialog image byte-identical.
+    window.on_undo()
+    QApplication.processEvents()
+    assert np.array_equal(window.canvas.get_image_numpy(), pre)
+    assert not window.history.can_undo()
+
+
+@pytest.mark.gui
+def test_on_denoise_cancel_restores_base_silently(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Cancel: the pre-dialog pixels are restored capture-suppressed and
+    ZERO undo entries exist (no flash either)."""
+    from manga_ai_studio.gui.denoise_dialog import DenoiseDialog
+
+    window = _window_with_page(qtbot, tmp_path)
+    pre = window.canvas.get_image_numpy().copy()
+    # Baseline absent on a fresh folder-load page (the CR-01 state).
+    assert window.canvas._original_image_numpy is None
+
+    def _reject_exec(dlg):
+        dlg.strength_spin.setValue(20)  # preview would mutate mid-dialog
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(DenoiseDialog, "exec", _reject_exec)
+    window._on_denoise()
+    QApplication.processEvents()
+
+    assert np.array_equal(window.canvas.get_image_numpy(), pre)
+    assert not window.history.can_undo()
+    assert "Denoise applied." not in window.status_bar_left.text()
+    # Capture-suppressed: the fresh-page baseline is still absent.
+    assert window.canvas._original_image_numpy is None
+
+
+@pytest.mark.gui
+def test_on_denoise_gated_without_page_or_during_op(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Early return when no page is open or an async op is running — the
+    action AND the handler are both dark (the :2053 gate)."""
+    from manga_ai_studio.gui.denoise_dialog import DenoiseDialog
+
+    calls: list = []
+    monkeypatch.setattr(
+        DenoiseDialog,
+        "exec",
+        lambda dlg: calls.append(1) or QDialog.DialogCode.Accepted,
+    )
+
+    window = _window(qtbot, tmp_path)  # no page
+    assert not window.action_denoise.isEnabled()
+    window._on_denoise()
+    assert calls == []
+
+    window2 = _window_with_page(qtbot, tmp_path)
+    window2._op_running = True
+    window2._refresh_action_states()
+    assert not window2.action_denoise.isEnabled()
+    window2._on_denoise()
+    assert calls == []
+
+
+@pytest.mark.gui
+def test_on_denoise_apply_passes_result_values_to_denoise_page(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """The D-4 passthrough pin: the transform_fn hands EXACTLY the dialog's
+    four result_values to ``core.image_ops.denoise_page`` — full-res apply
+    passes the collected parameters through to the core math verbatim."""
+    import manga_ai_studio.gui.main_window as mw
+
+    window = _window_with_page(qtbot, tmp_path)
+    seen: list[tuple] = []
+    real_denoise_page = mw.image_ops.denoise_page
+
+    def _spy_denoise_page(image_rgb, strength, color=None, template=7, search=21):
+        seen.append((strength, color, template, search))
+        return real_denoise_page(image_rgb, strength, color, template, search)
+
+    monkeypatch.setattr(mw.image_ops, "denoise_page", _spy_denoise_page)
+    monkeypatch.setattr(
+        __import__(
+            "manga_ai_studio.gui.denoise_dialog", fromlist=["DenoiseDialog"]
+        ).DenoiseDialog,
+        "exec",
+        _fake_denoise_exec((13, 9, 5, 15)),
+    )
+    window._on_denoise()
+    QApplication.processEvents()
+
+    assert seen == [(13, 9, 5, 15)], (
+        "the dialog's four values must reach denoise_page positionally"
+    )

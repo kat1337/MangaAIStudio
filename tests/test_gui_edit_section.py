@@ -100,13 +100,16 @@ def test_edit_section_is_fourth_in_workflow_order(qtbot, tmp_path) -> None:
 
 @pytest.mark.gui
 def test_edit_body_is_two_column_grid_of_six_text_buttons(qtbot, tmp_path) -> None:
-    """The Edit body lays out EXACTLY six QToolButtons in a 2-column grid,
-    each rendered text-only (labels come from the actions)."""
+    """The Edit body lays out EXACTLY SEVEN QToolButtons in a 2-column grid,
+    each rendered text-only (labels come from the actions).
+
+    quick-260927-gde: honest contract update — the Denoise… tool joins as the
+    7th button (D-08 order keeps dialogs first; Denoise… trails the rotates)."""
     window = _window(qtbot, tmp_path)
 
     body = _edit_section(window).body
     buttons = _edit_buttons(window)
-    assert len(buttons) == 6, f"expected 6 buttons, found {len(buttons)}"
+    assert len(buttons) == 7, f"expected 7 buttons, found {len(buttons)}"
 
     grids = body.findChildren(QGridLayout)
     assert len(grids) == 1, "the Edit body should own exactly one QGridLayout"
@@ -120,9 +123,9 @@ def test_edit_body_is_two_column_grid_of_six_text_buttons(qtbot, tmp_path) -> No
         row, col, _, _ = grid.getItemPosition(idx)
         rows.add(row)
         cols.add(col)
-    # 2-column grid over three rows.
+    # 2-column grid over four rows.
     assert cols == {0, 1}
-    assert rows == {0, 1, 2}
+    assert rows == {0, 1, 2, 3}
     for btn in buttons:
         assert btn.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextOnly
 
@@ -144,6 +147,7 @@ def test_buttons_default_action_identity(qtbot, tmp_path) -> None:
         window.action_rotate_cw,
         window.action_rotate_ccw,
         window.action_rotate_180,
+        window.action_denoise,
     ]
     bound = [btn.defaultAction() for btn in _edit_buttons(window)]
     assert bound == expected
@@ -350,11 +354,15 @@ def test_slimmed_actions_carry_no_shortcuts(qtbot, tmp_path) -> None:
 def test_all_six_buttons_start_disabled_then_follow_gating(
     qtbot, tmp_path
 ) -> None:
-    """With no page open all six default-action buttons are disabled;
+    """With no page open all seven default-action buttons are disabled;
     after a page load (and _refresh_action_states) they enable — gating is
-    inherited, no button-side mirror code exists."""
+    inherited, no button-side mirror code exists.
+
+    quick-260927-gde: the Denoise… button's gating parity rides the SAME
+    ``page_open and not self._op_running`` loop as Curves/Resize (D-3)."""
     window = _window(qtbot, tmp_path)
     buttons = _edit_buttons(window)
+    assert len(buttons) == 7
 
     for btn in buttons:
         assert not btn.isEnabled(), f"{btn.text()} should start disabled"
@@ -362,3 +370,65 @@ def test_all_six_buttons_start_disabled_then_follow_gating(
     loaded = _window_with_page(qtbot, tmp_path)
     for btn in _edit_buttons(loaded):
         assert btn.isEnabled(), f"{btn.text()} should enable after page load"
+
+    # Denoise gates identically while an async op runs.
+    loaded._op_running = True
+    loaded._refresh_action_states()
+    denoise_btn = next(
+        btn
+        for btn in _edit_buttons(loaded)
+        if btn.defaultAction() is loaded.action_denoise
+    )
+    assert not denoise_btn.isEnabled()
+    loaded._op_running = False
+    loaded._refresh_action_states()
+    assert denoise_btn.isEnabled()
+
+
+# ===========================================================================
+# quick-260927-gde — the 7th button: Denoise…
+# ===========================================================================
+
+
+@pytest.mark.gui
+def test_denoise_button_default_action_is_action_denoise(qtbot, tmp_path) -> None:
+    """The Denoise… button's ``defaultAction()`` IDENTITY-equals the live
+    ``window.action_denoise`` (setDefaultAction binding — enablement/tooltip
+    inheritance is free, the 09-03 contract)."""
+    window = _window(qtbot, tmp_path)
+
+    denoise_btn = next(
+        btn
+        for btn in _edit_buttons(window)
+        if btn.defaultAction() is not None
+        and btn.defaultAction().text() == "Denoise\u2026"
+    )
+    assert denoise_btn.defaultAction() is window.action_denoise
+    assert window.action_denoise.text() == "Denoise\u2026"
+
+
+@pytest.mark.gui
+def test_denoise_button_click_reaches_on_denoise(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Clicking the Denoise… button invokes the same ``_on_denoise`` handler
+    the action's triggered signal carries (spy on the class method BEFORE the
+    window is constructed; the dialog is monkeypatched away — no native
+    modal loop)."""
+    calls: list[str] = []
+
+    def spy(self) -> None:  # pragma: no cover - replaced wholesale below
+        calls.append("denoise")
+
+    monkeypatch.setattr(MainWindow, "_on_denoise", spy)
+    window = _window_with_page(qtbot, tmp_path)
+
+    denoise_btn = next(
+        btn
+        for btn in _edit_buttons(window)
+        if btn.defaultAction() is window.action_denoise
+    )
+    assert denoise_btn.isEnabled()
+    denoise_btn.click()
+    QApplication.processEvents()
+    assert calls == ["denoise"]
