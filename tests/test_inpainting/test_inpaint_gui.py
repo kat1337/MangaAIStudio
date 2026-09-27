@@ -726,3 +726,152 @@ def test_inpaint_second_pass_preserves_first_result(qtbot, tmp_path) -> None:
     assert tuple(canvas._original_image_numpy[3, 3]) == (10, 20, 30), (
         "preview original should remain the pre-first-inpaint base"
     )
+
+
+# ===========================================================================
+# quick-260927-gde — in-worker post-inpaint denoise (Task 2)
+# ===========================================================================
+
+
+def _grain_page_16x() -> np.ndarray:
+    """A 128x128 channel-identical grain page (denoise on it is ms-fast)."""
+    rng = np.random.default_rng(11)
+    plane = np.clip(190 + rng.normal(0.0, 14.0, (128, 128)).astype(np.int16), 0, 255).astype(np.uint8)
+    return np.stack([plane, plane, plane], axis=-1)
+
+
+def _page_mask(page: np.ndarray) -> np.ndarray:
+    """The 48x48 inpaint block the worker tests paint."""
+    mask = np.zeros(page.shape[:2], dtype=np.uint8)
+    mask[40:88, 40:88] = 255
+    return mask
+
+
+def _run_inpaint_on_page(window: MainWindow, page: np.ndarray, model) -> dict:
+    """Drive the 7-arg worker form directly: the page's mask rides
+    manual_bin (a 48x48 block), profile from the window."""
+    return window._run_inpaint_task(
+        page.copy(),
+        [],              # boxes_snapshot
+        _page_mask(page),  # manual_bin
+        np.zeros(page.shape[:2], dtype=np.uint8),  # erase_bin
+        (2048, 2048),    # max_size
+        "fake.pt",       # model_path
+        model,           # model
+    )
+
+
+@pytest.mark.gui
+def test_inpaint_worker_denoises_inpaint_region_when_enabled(
+    qtbot, tmp_path
+) -> None:
+    """Toggle on (the default): the worker output differs from a toggle-off
+    run inside the inpainted region and stays byte-identical far outside it."""
+    window = _make_window(qtbot, tmp_path)
+    page = _grain_page_16x()
+    model = _FakeInpaintModel(fill_value=7)
+
+    window.detection_body.denoise_checkbox.setChecked(True)
+    result_on = _run_inpaint_on_page(window, page, model)
+    window.detection_body.denoise_checkbox.setChecked(False)
+    result_off = _run_inpaint_on_page(window, page, model)
+
+    img_on = result_on["image"]
+    img_off = result_off["image"]
+    assert img_on.shape == img_off.shape == page.shape
+
+    # Inside the mask core: the denoised run differs from the raw inpaint.
+    core = np.zeros(page.shape[:2], dtype=bool)
+    core[44:84, 44:84] = True
+    assert not np.array_equal(img_on[core], img_off[core]), (
+        "the denoise must alter the inpainted region when enabled"
+    )
+    # Far outside the grown+faded mask: byte-identical to the legacy result.
+    outer = np.ones(page.shape[:2], dtype=bool)
+    outer[30:98, 30:98] = False
+    assert np.array_equal(img_on[outer], img_off[outer]), (
+        "pixels outside the inpaint region must never be touched"
+    )
+
+
+@pytest.mark.gui
+def test_inpaint_worker_fill_only_run_skips_denoise(qtbot, tmp_path) -> None:
+    """fill_only=True: the output is byte-identical to the legacy fill-only
+    result — the guard proves the denoise never runs on a fill pass."""
+    window = _make_window(qtbot, tmp_path)
+    window.detection_body.denoise_checkbox.setChecked(True)  # ON, and still skipped
+    page = _grain_page_16x()
+
+    result = window._run_inpaint_task(
+        page.copy(),
+        [],              # boxes_snapshot
+        _page_mask(page),
+        np.zeros(page.shape[:2], dtype=np.uint8),
+        (2048, 2048),
+        "fake.pt",
+        _FakeInpaintModel(fill_value=7),
+        fill_only=True,
+    )
+
+    # The fill-only return zeroes the inpaint plane, so the expected legacy
+    # output is the page itself (no fill specs either — boxes_snapshot empty).
+    assert result["image"].shape == page.shape
+    assert np.array_equal(result["image"], page), (
+        "a fill-only run with empty fill specs must stay byte-identical"
+    )
+    assert result.get("mode") == "fill_only"
+
+
+@pytest.mark.gui
+def test_inpaint_worker_toggle_off_is_byte_identical_to_legacy(
+    qtbot, tmp_path
+) -> None:
+    """Toggle off: the worker output is byte-identical to the pre-task
+    behavior — no accidental denoise (also pins the ON default not leaking
+    into tests that never touched the checkbox)."""
+    window = _make_window(qtbot, tmp_path)
+    window.detection_body.denoise_checkbox.setChecked(False)
+    page = _grain_page_16x()
+    model = _FakeInpaintModel(fill_value=7)
+
+    result = _run_inpaint_on_page(window, page, model)
+
+    # Legacy shape: inpaint_patches whole-page fast path -> fake fills the
+    # whole page with 7, halo-limited to the mask.
+    from manga_ai_studio.core.inpaint_patching import inpaint_patches
+
+    legacy, _ = inpaint_patches(
+        page.copy(), _page_mask(page), (2048, 2048), lambda rgb, m: model.inpaint(rgb, m)
+    )
+    assert np.array_equal(result["image"], legacy), (
+        "a disabled toggle must leave the inpaint result byte-identical"
+    )
+
+
+@pytest.mark.gui
+def test_inpaint_worker_denoise_failure_keeps_inpaint_result(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """A denoise hiccup must never fail a finished inpaint: the patched
+    core helper raises, the worker logs and returns the UNdenoised page."""
+    window = _make_window(qtbot, tmp_path)
+    window.detection_body.denoise_checkbox.setChecked(True)
+    page = _grain_page_16x()
+    model = _FakeInpaintModel(fill_value=7)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("denoise exploded")
+
+    monkeypatch.setattr(
+        "manga_ai_studio.core.image_ops.denoise_inpaint_region", _boom
+    )
+    result = _run_inpaint_on_page(window, page, model)
+
+    from manga_ai_studio.core.inpaint_patching import inpaint_patches
+
+    legacy, _ = inpaint_patches(
+        page.copy(), _page_mask(page), (2048, 2048), lambda rgb, m: model.inpaint(rgb, m)
+    )
+    assert np.array_equal(result["image"], legacy), (
+        "the inpaint result must survive a denoise failure untouched"
+    )

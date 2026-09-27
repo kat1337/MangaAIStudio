@@ -127,6 +127,7 @@ def test_all_section_controls_reachable_in_tab_chain(qtbot) -> None:
 
     controls = [
         panel.detect_checkbox,
+        panel.denoise_checkbox,
         panel.dilation_slider,
         panel.dilation_spinbox,
         panel.std_dev_threshold_spin,
@@ -239,6 +240,7 @@ def controls_for(panel: DetectionSettingsBody) -> list:
     """The section controls (the radius pair is one row, both widgets)."""
     return [
         panel.detect_checkbox,
+        panel.denoise_checkbox,
         panel.dilation_slider,
         panel.dilation_spinbox,
         panel.std_dev_threshold_spin,
@@ -530,3 +532,65 @@ def test_startup_defaults_detect_boxes_on_when_no_key(
 
     assert window.detection_body.detect_checkbox.isChecked() is True
     assert window.action_detect_boxes_mode.isChecked() is True
+
+# ===========================================================================
+# quick-260927-gde — post-inpaint denoise toggle (Task 2)
+# ===========================================================================
+
+
+@pytest.mark.gui
+def test_detection_settings_has_denoise_toggle_default_on(qtbot) -> None:
+    """DetectionSettingsBody carries the Denoise-after-inpainting checkbox:
+    default checked (the vendored DenoiserConfig default), and its tooltip
+    names the inpainted-region scope + the INI strengths location."""
+    panel = DetectionSettingsBody()
+    qtbot.addWidget(panel)
+
+    assert panel.denoise_checkbox.isChecked() is True
+    tip = panel.denoise_checkbox.toolTip()
+    assert "inpainted" in tip
+    assert "[Denoiser]" in tip
+
+    # Signal parity: toggling emits denoise_enabled_changed(bool).
+    spy = Mock()
+    panel.denoise_enabled_changed.connect(spy)
+    panel.denoise_checkbox.setChecked(False)
+    spy.assert_called_once_with(False)
+
+
+@pytest.mark.gui
+def test_denoise_toggle_round_trips_through_profile_ini(qtbot, tmp_path) -> None:
+    """Toggle off -> profile.denoiser.denoising_enabled False -> saved INI
+    reads back False through a fresh ProfileManager; toggle on -> True (the
+    D-2 profile-INI pattern — NOT QSettings)."""
+    window = _window(qtbot, tmp_path)
+
+    window.detection_body.denoise_checkbox.setChecked(False)
+    assert window.profile_manager.config.current_profile.denoiser.denoising_enabled is False
+
+    fresh = ProfileManager(tmp_path)
+    fresh.load_profile("default")
+    assert fresh.config.current_profile.denoiser.denoising_enabled is False
+
+    window.detection_body.denoise_checkbox.setChecked(True)
+    assert window.profile_manager.config.current_profile.denoiser.denoising_enabled is True
+    fresh2 = ProfileManager(tmp_path)
+    fresh2.load_profile("default")
+    assert fresh2.config.current_profile.denoiser.denoising_enabled is True
+
+
+@pytest.mark.gui
+def test_denoise_toggle_populated_from_profile_at_startup(qtbot, tmp_path) -> None:
+    """A profile persisted with denoising_enabled=False renders the checkbox
+    UNchecked after the startup population — and the population is
+    signal-silent (a re-emit would fire the handler and persist True back
+    over the user's False)."""
+    pm = ProfileManager(tmp_path)
+    pm.config.current_profile.denoiser.denoising_enabled = False
+
+    window = MainWindow(pm)
+    qtbot.addWidget(window)
+
+    assert window.detection_body.denoise_checkbox.isChecked() is False
+    # The population never wrote the default back over the persisted value.
+    assert pm.config.current_profile.denoiser.denoising_enabled is False
