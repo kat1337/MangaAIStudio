@@ -32,8 +32,10 @@ Two features in Manga AI Studio (C:\Src\Manga AI Studio):
 - It does NOT apply to or alter the user's mask planes — masks are inputs,
   not targets. User's exact words: "this does not apply to masks, only to
   inpainter output, check panelcleaner code for a better idea."
-- Use the vendored `pancleaner` package's existing ops (cv2.fastNlMeans
-  family) rather than re-implementing.
+- Use the vendored `panelcleaner` package's existing ops (cv2.fastNlMeans
+  family) rather than re-implementing. (Corrected per RESEARCH §0: package is
+  `panelcleaner/`, not `pancleaner/`; it has primitives only — no
+  `denoiser.py` — so the orchestration is adapted into Manga AI Studio code.)
 
 ### D-2: Toggle placement (locked)
 - Right sidebar, Detection settings section, alongside the rest of the
@@ -87,9 +89,12 @@ Two features in Manga AI Studio (C:\Src\Manga AI Studio):
   (grayscale) / cv2.fastNlMeansDenoisingColored (color), params
   filter_strength, color_filter_strength, template_window_size (7),
   search_window_size (21).
-- Panel Cleaner Denoiser config knobs (pcleaner/config.py ~723-758):
-  noise_min_standard_deviation, denoise_mask_outline_thickness,
-  mask_edge_fade, denoise_level, color_denoise_level.
+- Panel Cleaner Denoiser config knobs (REAL names per RESEARCH §0 — upstream
+  pcleaner/config.py:694-704, vendored panelcleaner/config.py:739-749):
+  denoising_enabled (True), filter_strength (10), color_filter_strength (10),
+  noise_outline_size (5), noise_fade_radius (1), colored_images (False),
+  template_window_size (7), search_window_size (21). CONTEXT's earlier
+  `denoise_level`/`mask_edge_fade` names were wrong — superseded by these.
 - Manga AI Studio seams: `_on_inpaint_finished` (two worker call sites
   ~6623/~6741), `inpaint_patching.py` (patch loop owns the inpaint mask),
   `_build_edit_section` (main_window.py:528) for the Edit-section button,
