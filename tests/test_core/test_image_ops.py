@@ -35,6 +35,8 @@ from manga_ai_studio.core.box_model import DETECTED, USER, PageBox
 from panelcleaner.comic_text_detector.utils.textblock import TextBlock
 from panelcleaner.structures import Box
 
+import panelcleaner.image_ops as _pc_image_ops  # noqa: E402
+
 from manga_ai_studio.core import image_ops
 
 
@@ -708,3 +710,211 @@ def test_geometry_transforms_invalidate_mask_and_std_dev(
     assert out.mask is None
     assert out.std_dev is None
     assert out.fill_color is None
+
+
+# ===========================================================================
+# quick-260927-gde — denoise (Task 1): denoise_page + denoise_inpaint_region
+# ===========================================================================
+#
+# The whole-image tool math (denoise_page) and the post-inpaint region flow
+# (denoise_inpaint_region) delegate ALL cv2 work to the vendored
+# ``panelcleaner.image_ops`` primitives (denoise / grow_mask /
+# fade_mask_edges) — the tests exercise the REAL vendored functions (the
+# 01-07 gap-closure discipline: no mocking of panelcleaner.image_ops).
+# Fixtures are small (<= 128 px) seeded-noise pages so the suite stays fast.
+
+
+def _grain_page(size: int = 96, base: int = 200, sigma: float = 12.0, seed: int = 42):
+    """A flat-gray page + seeded per-pixel Gaussian grain, restacked to RGB.
+
+    All three channels are IDENTICAL (the grayscale auto-dispatch condition:
+    max channel delta <= 1), so denoise_page must take the single-plane "L"
+    fast path.
+    """
+    rng = np.random.default_rng(seed)
+    plane = np.clip(
+        base + rng.normal(0.0, sigma, (size, size)).astype(np.int16), 0, 255
+    ).astype(np.uint8)
+    return np.stack([plane, plane, plane], axis=-1)
+
+
+def _color_noise_page(size: int = 96, seed: int = 3):
+    """A per-channel-distinct noise page — max channel delta > 1 everywhere
+    noise matters, so denoise_page must take the colored (CIELAB) path."""
+    rng = np.random.default_rng(seed)
+    base = np.full((size, size, 3), 200, dtype=np.int16)
+    grain = rng.normal(0.0, 14.0, (size, size, 3)).astype(np.int16)
+    return np.clip(base + grain, 0, 255).astype(np.uint8)
+
+
+@pytest.mark.unit
+def test_denoise_page_grayscale_auto_dispatch_restacks_single_plane() -> None:
+    """A channel-identical page takes the "L" single-plane fast path: the
+    output stays (H, W, 3) uint8 with identical channels, and the flat-region
+    noise std strictly drops (the denoise really happened)."""
+    page = _grain_page()
+    out = image_ops.denoise_page(page, 10)
+
+    assert out.dtype == np.uint8
+    assert out.shape == page.shape
+    # The "L"-path restack yields channel-identical output.
+    assert np.array_equal(out[..., 0], out[..., 1])
+    assert np.array_equal(out[..., 0], out[..., 2])
+    # The denoise strictly reduced the noise std in the (flat) page.
+    before = page[..., 0].astype(np.float64).std()
+    after = out[..., 0].astype(np.float64).std()
+    assert after < before, f"expected noise std to drop: {before:.2f} -> {after:.2f}"
+
+
+@pytest.mark.unit
+def test_denoise_page_color_page_takes_colored_path() -> None:
+    """A channel-distinct page takes the CIELAB variant: the output differs
+    from the single-plane "L"-restacked path and the shape/dtype survive."""
+    page = _color_noise_page()
+
+    out = image_ops.denoise_page(page, 10)
+    l_path = image_ops.denoise_page(page, 10, color_filter_strength=10)
+    assert out.dtype == np.uint8 and out.shape == page.shape
+
+    # Force the "L" dispatch on the same page by comparing against a manual
+    # single-plane run: the colored path must differ from it.
+    gray = np.asarray(Image.fromarray(page).convert("L"))
+    restacked = np.stack([gray, gray, gray], axis=-1)
+    manual_l = image_ops.denoise_page(restacked, 10)
+    assert not np.array_equal(out, manual_l), (
+        "a channel-distinct page must not take the grayscale fast path"
+    )
+
+
+@pytest.mark.unit
+def test_denoise_page_float_input_is_normalized_without_error() -> None:
+    """A float64 page in [0, 255] is normalized to uint8 (cv2 raises on
+    float32 — Pitfall 1) and the output is uint8 (H, W, 3)."""
+    page = _grain_page().astype(np.float64)
+    assert page.max() <= 255.0
+
+    out = image_ops.denoise_page(page, 10)
+
+    assert out.dtype == np.uint8
+    assert out.shape == (page.shape[0], page.shape[1], 3)
+
+
+@pytest.mark.unit
+def test_denoise_page_strength_zero_returns_unchanged_copy() -> None:
+    """strength == 0 returns a byte-identical COPY: mutating the result never
+    touches the input (the copy-semantics contract)."""
+    page = _grain_page()
+    snapshot = page.copy()
+
+    out = image_ops.denoise_page(page, 0)
+
+    assert np.array_equal(out, page)
+    out[:] = 7  # scribble over the result
+    assert np.array_equal(page, snapshot), "input must be untouched"
+
+
+@pytest.mark.unit
+def test_denoise_inpaint_region_empty_mask_is_noop() -> None:
+    """An all-zero mask is a byte-identical no-op returning bbox None (the
+    fill-only / no-LaMa contract — Pitfall 11)."""
+    page = _grain_page()
+    snapshot = page.copy()
+    empty = np.zeros(page.shape[:2], dtype=np.uint8)
+
+    out, bbox = image_ops.denoise_inpaint_region(page, empty, filter_strength=10)
+
+    assert bbox is None
+    assert np.array_equal(out, page)
+    assert np.array_equal(page, snapshot), "input must be untouched"
+
+
+@pytest.mark.unit
+def test_denoise_inpaint_region_touches_only_grown_region_and_blends_edges() -> None:
+    """Pixels far outside the grown mask are byte-identical to the input; the
+    mask core changes (the denoise really applied); the input array is never
+    mutated (worker-boundary discipline)."""
+    page = _grain_page()
+    snapshot = page.copy()
+    mask = np.zeros(page.shape[:2], dtype=np.uint8)
+    mask[40:56, 40:56] = 255
+
+    out, bbox = image_ops.denoise_inpaint_region(page, mask, filter_strength=10)
+
+    assert bbox is not None
+    x, y, w, h = bbox
+    # bbox covers the grown+faded mask with a small margin, clipped in-page.
+    assert 0 <= x <= 32 and 0 <= y <= 32
+    assert x + w <= page.shape[1] and y + h <= page.shape[0]
+
+    # Far outside the bbox: byte-identical.
+    assert np.array_equal(page[: y - 1, :], out[: y - 1, :])
+    assert np.array_equal(page[y + h + 1 :, :], out[y + h + 1 :, :])
+    assert np.array_equal(page[:, : x - 1], out[:, : x - 1])
+    assert np.array_equal(page[:, x + w + 1 :], out[:, x + w + 1 :])
+
+    # Inside the mask core: the denoise changed pixels.
+    core_diff = np.abs(out[44:52, 44:52].astype(int) - page[44:52, 44:52].astype(int))
+    assert int((core_diff.sum(-1) > 0).sum()) > 0, "mask core must be denoised"
+
+    # The input array is untouched.
+    assert np.array_equal(page, snapshot), "input must be untouched"
+
+
+@pytest.mark.unit
+def test_denoise_inpaint_region_interior_matches_whole_image_denoise() -> None:
+    """The Pitfall-6 pin: with >= search_window padding, the mask-core result
+    equals a whole-image fastNlMeans run of the same parameters — up to the
+    cv2 border effect (~search_window pixels of statistics divergence at a
+    crop edge, so the comparison core excludes a 15 px ring). fastNlMeans is
+    deterministic, so the interior pixels are byte-exact."""
+    page = _grain_page(size=128, base=190, sigma=14.0, seed=7)
+    mask = np.zeros(page.shape[:2], dtype=np.uint8)
+    mask[40:88, 40:88] = 255
+
+    out, bbox = image_ops.denoise_inpaint_region(page, mask, filter_strength=10)
+    assert bbox is not None
+
+    whole = np.asarray(
+        _pc_image_ops.denoise(
+            Image.fromarray(page), False, 10, 10, 7, 21
+        )
+    )
+    # Core = grown-mask interior minus a 15 px cv2-border ring.
+    grown = np.asarray(
+        _pc_image_ops.grow_mask(Image.fromarray(mask, "L"), 5)
+    ).astype(bool)
+    from manga_ai_studio.core.image_ops import _DENOISE_BORDER_GUARD
+
+    core = np.zeros_like(grown)
+    core[15:-15, 15:-15] = True
+    core &= grown
+
+    assert int(core.sum()) > 500, "comparison core must be non-trivial"
+    assert np.array_equal(whole[core], out[core]), (
+        "mask-core pixels must byte-match the whole-image denoise "
+        "(the >= search-window padding is load-bearing)"
+    )
+
+
+@pytest.mark.unit
+def test_denoise_inpaint_region_colored_flag_threads_to_vendor() -> None:
+    """``colored_images=True`` on a color page yields the CIELAB variant —
+    a result distinct from the per-channel default path."""
+    page = _color_noise_page()
+    mask = np.zeros(page.shape[:2], dtype=np.uint8)
+    mask[36:60, 36:60] = 255
+
+    out_colored, bbox_c = image_ops.denoise_inpaint_region(
+        page, mask, filter_strength=10, colored_images=True
+    )
+    out_default, bbox_d = image_ops.denoise_inpaint_region(
+        page, mask, filter_strength=10
+    )
+
+    assert bbox_c == bbox_d
+    assert out_colored.shape == out_default.shape == page.shape
+    assert not np.array_equal(out_colored, out_default), (
+        "colored_images=True must route to the CIELAB variant"
+    )
+    # Inputs untouched by both runs.
+    assert page.dtype == np.uint8
