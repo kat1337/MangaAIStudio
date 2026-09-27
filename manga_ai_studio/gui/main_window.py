@@ -7188,17 +7188,26 @@ class MainWindow(QMainWindow):
         # 11. A denoise hiccup must never fail a finished inpaint: any
         # exception keeps the undenoised result.
         if not fill_only and np.any(inpaint_binary):
+            # m-1 (260927-gde review): normalize the whole config into ONE
+            # tuple inside a single guarded block — the denoise call only
+            # runs when every normalization succeeded, so a failure can
+            # never leave a partially-bound local (swallowed-NameError
+            # window). The unpack below is atomic: all six names bind or
+            # none do.
             try:
                 denoiser_cfg = self.profile_manager.config.current_profile.denoiser
-                enabled = bool(denoiser_cfg.denoising_enabled)
-                strength = int(denoiser_cfg.filter_strength)
-                color_strength = int(denoiser_cfg.color_filter_strength)
-                colored = bool(denoiser_cfg.colored_images)
-                outline = int(denoiser_cfg.noise_outline_size)
-                fade = int(denoiser_cfg.noise_fade_radius)
+                denoiser_params = (
+                    bool(denoiser_cfg.denoising_enabled),
+                    int(denoiser_cfg.filter_strength),
+                    int(denoiser_cfg.color_filter_strength),
+                    bool(denoiser_cfg.colored_images),
+                    int(denoiser_cfg.noise_outline_size),
+                    int(denoiser_cfg.noise_fade_radius),
+                )
             except Exception:
-                enabled = False
-            if enabled:
+                denoiser_params = None
+            if denoiser_params is not None and denoiser_params[0]:
+                enabled, strength, color_strength, colored, outline, fade = denoiser_params
                 try:
                     denoised_rgb, _den_bbox = denoise_inpaint_region(
                         result_rgb,

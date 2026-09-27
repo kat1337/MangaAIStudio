@@ -93,6 +93,13 @@ class DenoiseDialog(QDialog):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(_PREVIEW_DEBOUNCE_MS)
         self._preview_timer.timeout.connect(self._render_preview_now)
+        # M-1 (260927-gde review): this wrapper OUTLIVES exec() (parented to
+        # MainWindow), so a timer armed inside the debounce window when the
+        # dialog is accepted/rejected would fire an orphan preview render —
+        # painting a stale downscaled frame over the just-applied full-res
+        # result (or the restored base on Cancel). finished covers BOTH
+        # closing paths (accept() and reject()/close()).
+        self.finished.connect(self._preview_timer.stop)
 
         # D-12: 14px Body base font from birth (A4 — assert pixelSize).
         base_font = QFont(self.font())

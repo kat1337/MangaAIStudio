@@ -700,7 +700,14 @@ def denoise_page(
         search_window_size,
     )
     out = np.asarray(denoised, dtype=np.uint8)
-    assert out.shape == (h_img, w_img, 3)
+    # m-2 (260927-gde review): the canvas (H, W, 3) contract is a runtime
+    # guarantee, not a debug aid — assert is stripped under -O, so raise.
+    # (dtype is already pinned at entry by _denoise_entry + the cast above.)
+    if out.shape != (h_img, w_img, 3):
+        raise ValueError(
+            f"denoise returned wrong canvas shape: {out.shape}"
+            f" != {(h_img, w_img, 3)}"
+        )
     return np.ascontiguousarray(out)
 
 

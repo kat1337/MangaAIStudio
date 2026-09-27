@@ -128,3 +128,37 @@ def test_denoise_dialog_is_pure_collector(qtbot) -> None:
     # canvas reference exists on the dialog at all.
     assert not hasattr(dlg, "canvas")
     assert frames, "the direct render should have produced a frame"
+
+
+@pytest.mark.gui
+def test_denoise_dialog_finished_stops_debounce_timer(qtbot) -> None:
+    """Finishing the dialog STOPS the debounce timer (M-1, 260927-gde
+    review): the wrapper outlives exec() (parented to MainWindow), so an
+    orphan preview render firing after accept()/reject() would paint a
+    stale downscaled frame over the just-applied full-res result (or the
+    restored base on Cancel). Armed timer + close -> timer inactive and
+    the preview_callback receives NO further calls."""
+    page = _big_grain_page(240, 320, seed=11)
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg.show()
+    qtbot.wait(450)  # the construction-time render lands after its debounce
+    initial_count = len(frames)
+    assert initial_count == 1, f"exactly one initial render, got {initial_count}"
+
+    # Arm the debounce with a spin change...
+    dlg.strength_spin.setValue(17)
+    assert dlg._preview_timer.isActive()
+    # ...then close the dialog (no exec()): finish must stop the timer.
+    dlg.close()
+
+    assert not dlg._preview_timer.isActive(), (
+        "the debounce timer must be stopped when the dialog finishes"
+    )
+    # Hand control back to the event loop — the window in which the orphan
+    # fire WOULD have landed before the fix — and assert silence.
+    qtbot.wait(500)
+    assert len(frames) == initial_count, (
+        "no preview render may fire after the dialog has finished"
+    )
