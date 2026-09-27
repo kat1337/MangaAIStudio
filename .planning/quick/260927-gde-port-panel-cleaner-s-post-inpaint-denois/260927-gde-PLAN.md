@@ -331,7 +331,8 @@ RED → GREEN: the 8 new tests fail with ImportError/AttributeError before imple
      - NEW `test_denoise_button_default_action_is_action_denoise` (setDefaultAction identity).
      - NEW `test_denoise_button_click_reaches_on_denoise` (click → handler invoked, dialog
        monkeypatched — no native loop).
-   - `tests/test_gui_image_dialogs.py` (mirroring the `_on_curves` tests there):
+   - `tests/test_gui_image_dialogs.py` (mirroring the `_on_curves` MainWindow handler tests in
+     `tests/test_gui_curves_dialog.py:654-850`):
      - `test_on_denoise_apply_pushes_one_image_only_entry` — with a page open and the dialog
        class monkeypatched to return fixed `result_values`, Apply → exactly ONE image-only
        undo entry, flash "Denoise applied.", mask/boxes untouched, `geometry_altered` not set.
@@ -339,6 +340,10 @@ RED → GREEN: the 8 new tests fail with ImportError/AttributeError before imple
        capture-suppressed, zero undo entries.
      - `test_on_denoise_gated_without_page_or_during_op` — early return when
        `_current_page_index() is None` or `_op_running` (action + handler both dark).
+     - `test_on_denoise_apply_passes_result_values_to_denoise_page` — with the dialog
+       monkeypatched to fixed `result_values`, assert the `transform_fn` hands EXACTLY those
+       four values to `manga_ai_studio.core.image_ops.denoise_page` (full-res apply passes
+       dialog values through to core math, pinning the D-4 parameter passthrough end-to-end).
 
 **Verify**
 ```
@@ -353,11 +358,17 @@ RED → GREEN: the 8 new tests fail with ImportError/AttributeError before imple
 - [ ] 10 new tests + 2 honest test updates green via the pinned interpreter; existing curves-dialog tests untouched and green.
 - [ ] Commits: `test(quick-260927-gde): ...` (RED) then `feat(quick-260927-gde): global denoise tool ...`.
 
+**Deviation notes**
+- No Tools-menu or Edit-menu membership by design — D-09 menu slimming (STATE.md:345) keeps
+  image-op actions as EditSection state holders only; the executor must repeat this in
+  SUMMARY.md deviations.
+
 ---
 
 ## Ledger note (expected test-count growth)
 
-New test functions specified: Task 1 = 8, Task 2 = 7, Task 3 = 10 → **+25**.
+New test functions specified: Task 1 = 8, Task 2 = 7, Task 3 = 10 (4 dialog + 2 NEW
+edit-section + 4 handler) → **+25**.
 Expected suite after execution: **1565 → ~1590 collected** (ledger entry: `suite ≈1590 = 1565 + 25`,
 plus 2 known environmental flakes unchanged). Two existing tests are honestly updated, not added
 (detection-settings row enumeration; Edit-section grid/gating six→seven).
