@@ -112,8 +112,14 @@ beyond the existing file-loading boundaries.
 **Action**
 1. Add a top-level import `from panelcleaner import image_ops as _pc_image_ops` (Qt-free; cv2 +
    numpy + PIL only — preserves the module's headless purity; numpy-1.x-safe code only).
-2. `denoise_page(image_rgb, strength: int, template_window_size: int = 7,
-   search_window_size: int = 21) -> np.ndarray` — whole-image tool math (D-3/D-4):
+2. `denoise_page(image_rgb, strength: int, color_filter_strength: int | None = None,
+   template_window_size: int = 7, search_window_size: int = 21) -> np.ndarray` — whole-image
+   tool math (D-3/D-4). `color_filter_strength=None` (default) keeps the h = h_color =
+   strength coupling; an explicit value denoises chroma independently on the colored path
+   (grayscale pages have no chroma — the parameter is unused there). This positional order
+   (strength, color_filter_strength, template_window_size, search_window_size) is the
+   CONTRACT Task 3's `denoise_page(base, *dialog.result_values)` splat depends on:
+   result_values = (strength, color_strength, template_window, search_window).
    - Normalize entry: `arr = np.ascontiguousarray(image_rgb, dtype=np.uint8)` (Pitfall 1 —
      cv2 raises on float32); `strength = max(0, int(strength))`; `strength == 0` → return
      `arr.copy()` unchanged.
@@ -121,8 +127,9 @@ beyond the existing file-loading boundaries.
      page, convert to PIL "L", call `_pc_image_ops.denoise(pil_l, False, strength, strength,
      template_window_size, search_window_size)`, restack the 2-D result to `(H, W, 3)`
      (Pitfall 3 — canvas contract is (H,W,3), `inpaint_patching.py:434`). Otherwise call
-     `_pc_image_ops.denoise(Image.fromarray(arr), True, strength, strength, template, search)`
-     (the color-preserving CIELAB variant, h = h_color = strength per D-4).
+     `_pc_image_ops.denoise(Image.fromarray(arr), True, strength,
+     strength if color_filter_strength is None else color_filter_strength, template, search)`
+     (the color-preserving CIELAB variant).
    - NO BGR flip anywhere (Pitfall 2). Returns a new array; input never mutated.
 3. `denoise_inpaint_region(image_rgb, inpaint_binary, filter_strength: int = 10,
    color_filter_strength: int = 10, colored_images: bool = False, outline_size: int = 5,
