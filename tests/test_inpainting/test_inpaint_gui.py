@@ -761,6 +761,25 @@ def _run_inpaint_on_page(window: MainWindow, page: np.ndarray, model) -> dict:
     )
 
 
+class _NoisyInpaintModel(_FakeInpaintModel):
+    """_FakeInpaintModel family member: the "inpainted" output is seeded
+    GRAIN around fill_value instead of a constant — a post-inpaint denoise
+    has real noise to remove (a constant region denoises to itself, which
+    would false-negative the toggle-on assertion)."""
+
+    def inpaint(self, image_rgb: np.ndarray, mask_binary: np.ndarray) -> np.ndarray:
+        self.calls.append({"image": image_rgb, "mask": mask_binary})
+        rng = np.random.default_rng(23)
+        out = np.clip(
+            np.full(image_rgb.shape, self.fill_value, dtype=np.int16)
+            + rng.normal(0, 15.0, image_rgb.shape).astype(np.int16),
+            0,
+            255,
+        ).astype(np.uint8)
+        self.last_returned = out
+        return out
+
+
 @pytest.mark.gui
 def test_inpaint_worker_denoises_inpaint_region_when_enabled(
     qtbot, tmp_path
@@ -769,7 +788,7 @@ def test_inpaint_worker_denoises_inpaint_region_when_enabled(
     run inside the inpainted region and stays byte-identical far outside it."""
     window = _make_window(qtbot, tmp_path)
     page = _grain_page_16x()
-    model = _FakeInpaintModel(fill_value=7)
+    model = _NoisyInpaintModel(fill_value=190)
 
     window.detection_body.denoise_checkbox.setChecked(True)
     result_on = _run_inpaint_on_page(window, page, model)
@@ -862,6 +881,12 @@ def test_inpaint_worker_denoise_failure_keeps_inpaint_result(
     def _boom(*args, **kwargs):
         raise RuntimeError("denoise exploded")
 
+    # main_window binds the helper by name at import; the wiring pin must
+    # patch THAT name (the one the worker resolves) — patching the core
+    # module attribute alone would never be reached.
+    monkeypatch.setattr(
+        "manga_ai_studio.gui.main_window.denoise_inpaint_region", _boom
+    )
     monkeypatch.setattr(
         "manga_ai_studio.core.image_ops.denoise_inpaint_region", _boom
     )

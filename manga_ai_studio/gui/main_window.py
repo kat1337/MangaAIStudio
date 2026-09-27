@@ -67,6 +67,7 @@ from PySide6.QtWidgets import (
 from manga_ai_studio.adapters.factory import backend_factory
 from manga_ai_studio.config.profile_manager import ProfileManager
 from manga_ai_studio.core import image_ops, project_io
+from manga_ai_studio.core.image_ops import denoise_inpaint_region
 from manga_ai_studio.core.box_model import (
     DETECTED,
     USER,
@@ -4389,6 +4390,12 @@ class MainWindow(QMainWindow):
             self._on_std_dev_threshold_changed
         )
         self.detection_body.masker_params_changed.connect(self._on_masker_params_changed)
+        # quick-260927-gde (D-2): the post-inpaint denoiser toggle persists
+        # through the profile INI [Denoiser] — the _on_masker_params_changed
+        # pattern, not QSettings (a quality knob, not view-state).
+        self.detection_body.denoise_enabled_changed.connect(
+            self._on_denoise_enabled_changed
+        )
 
         # Startup population (D-10 + RESEARCH §4.1, delivered by 08-01): render
         # the persisted profile masker values + the persisted Detect Boxes
@@ -4400,6 +4407,13 @@ class MainWindow(QMainWindow):
         self.action_detect_boxes_mode.blockSignals(was)
         self.detection_body.set_masker_values(
             self.profile_manager.config.current_profile.masker, detect_boxes
+        )
+        # quick-260927-gde: seed the denoiser toggle from the profile
+        # (blockSignals inside set_denoise_enabled — never a save-back; a
+        # legacy INI without [Denoiser] yields True via the vendored import
+        # fallback).
+        self.detection_body.set_denoise_enabled(
+            bool(self.profile_manager.config.current_profile.denoiser.denoising_enabled)
         )
 
         self._refresh_action_states()
@@ -4613,6 +4627,18 @@ class MainWindow(QMainWindow):
         profile = self.profile_manager.config.current_profile
         for key, value in self.detection_body.masker_values().items():
             setattr(profile.masker, key, value)
+        self._save_masker_profile()
+
+    def _on_denoise_enabled_changed(self, checked: bool) -> None:
+        """Denoise-after-inpainting toggle flipped -> persist to the profile
+        INI [Denoiser] (quick-260927-gde, D-2).
+
+        Mirrors ``_on_masker_params_changed``: one setattr onto
+        ``profile.denoiser`` + one ``_save_masker_profile`` commit. No
+        QSettings key — a quality knob is not view-state (D-2/Pitfall 9).
+        """
+        profile = self.profile_manager.config.current_profile
+        profile.denoiser.denoising_enabled = bool(checked)
         self._save_masker_profile()
 
     # ------------------------------------------------------ history (plan 06)
@@ -7076,6 +7102,42 @@ class MainWindow(QMainWindow):
             result_rgb = model.inpaint(page_with_fill, inpaint_binary)  # type: ignore[union-attr]
             patch_union = compute_mask_bbox(inpaint_binary)
             patch_count = 1 if max(h, w) <= max(max_size) else 1
+
+        # quick-260927-gde: post-inpaint region denoise (D-1) — worker-thread
+        # only, immediately after a successful inpaint and before the result
+        # is emitted. Targets ONLY the composite inpaint binary (grown,
+        # edge-faded, masked paste-back); never the mask planes (D-1). No Qt
+        # objects here (Worker conventions). Guards: the toggle/profile read
+        # is try/except-guarded (the :6889 threshold-read pattern); a
+        # fill_only run never reaches the inpaint path, and an empty binary
+        # is a no-op inside the core helper — both stand alone per Pitfall
+        # 11. A denoise hiccup must never fail a finished inpaint: any
+        # exception keeps the undenoised result.
+        if not fill_only and np.any(inpaint_binary):
+            try:
+                denoiser_cfg = self.profile_manager.config.current_profile.denoiser
+                enabled = bool(denoiser_cfg.denoising_enabled)
+                strength = int(denoiser_cfg.filter_strength)
+                color_strength = int(denoiser_cfg.color_filter_strength)
+                colored = bool(denoiser_cfg.colored_images)
+                outline = int(denoiser_cfg.noise_outline_size)
+                fade = int(denoiser_cfg.noise_fade_radius)
+            except Exception:
+                enabled = False
+            if enabled:
+                try:
+                    denoised_rgb, _den_bbox = denoise_inpaint_region(
+                        result_rgb,
+                        inpaint_binary,
+                        filter_strength=strength,
+                        color_filter_strength=color_strength,
+                        colored_images=colored,
+                        outline_size=outline,
+                        fade_radius=fade,
+                    )
+                    result_rgb = denoised_rgb
+                except Exception as exc:
+                    logger.warning(f"Post-inpaint denoise skipped: {exc}")
 
         # Union bbox: fill+inpaint coverage or patch union — take union of fill bbox + patch union
         try:

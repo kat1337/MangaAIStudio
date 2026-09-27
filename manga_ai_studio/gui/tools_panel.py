@@ -185,6 +185,8 @@ class DetectionSettingsBody(QWidget):
     dilation_changed = Signal(int)
     std_dev_threshold_changed = Signal(float)
     masker_params_changed = Signal()
+    # quick-260927-gde: the post-inpaint denoiser toggle (D-2).
+    denoise_enabled_changed = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -209,6 +211,22 @@ class DetectionSettingsBody(QWidget):
         )
         self.detect_checkbox.toggled.connect(self.detect_boxes_changed)
         form.addRow(self.detect_checkbox)
+
+        # 1b. Denoise after inpainting (quick-260927-gde, D-2/D-4) — checkbox
+        # ONLY (the strength knobs live in the profile INI [Denoiser]);
+        # default ON (the vendored DenoiserConfig default,
+        # panelcleaner/config.py:740). Persisted through the profile INI,
+        # NOT QSettings (a quality knob, not view-state — Pitfall 9).
+        self.denoise_checkbox = QCheckBox("Denoise after inpainting", self)
+        self.denoise_checkbox.setChecked(True)
+        self.denoise_checkbox.setToolTip(
+            "When on, a finished inpaint also denoises ONLY the freshly"
+            " inpainted regions (the inpainter's output — never your mask"
+            " planes or untouched art). Strength knobs live in the profile"
+            " INI ([Denoiser] section)."
+        )
+        self.denoise_checkbox.toggled.connect(self.denoise_enabled_changed)
+        form.addRow(self.denoise_checkbox)
 
         # 2. Dilation radius (D-06/D-09) — slider + spinbox mirror (the brush-row
         # blockSignals pattern). LIVE: re-dilates the current page.
@@ -423,6 +441,7 @@ class DetectionSettingsBody(QWidget):
             self.allow_colored_check,
             self.fast_selection_check,
             self.detect_checkbox,
+            self.denoise_checkbox,
         ]
         prev = [w.blockSignals(True) for w in widgets]
         try:
@@ -454,6 +473,20 @@ class DetectionSettingsBody(QWidget):
         finally:
             for widget, was in zip(widgets, prev):
                 widget.blockSignals(was)
+
+    def set_denoise_enabled(self, enabled: bool) -> None:
+        """Programmatically set the Denoise-after-inpainting toggle (D-2).
+
+        Runs with blockSignals (the ``set_masker_values`` precedent) so a
+        startup/load population never re-emits ``denoise_enabled_changed`` —
+        MainWindow seeds the persisted profile value at startup without a
+        save-back.
+        """
+        was = self.denoise_checkbox.blockSignals(True)
+        try:
+            self.denoise_checkbox.setChecked(bool(enabled))
+        finally:
+            self.denoise_checkbox.blockSignals(was)
 
 
 # Backwards-compat note: the old ``ToolsPanel`` class (tool row + these two
