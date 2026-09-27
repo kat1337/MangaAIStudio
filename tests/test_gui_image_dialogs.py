@@ -334,7 +334,9 @@ def test_on_denoise_gated_without_page_or_during_op(
         lambda dlg: calls.append(1) or QDialog.DialogCode.Accepted,
     )
 
-    window = _window(qtbot, tmp_path)  # no page
+    pm = ProfileManager(tmp_path / "cfg-empty")
+    window = MainWindow(pm)
+    qtbot.addWidget(window)
     assert not window.action_denoise.isEnabled()
     window._on_denoise()
     assert calls == []

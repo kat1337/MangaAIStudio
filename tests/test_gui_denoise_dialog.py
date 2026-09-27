@@ -86,19 +86,22 @@ def test_denoise_dialog_preview_is_debounced_and_downscaled(qtbot) -> None:
     dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
     qtbot.addWidget(dlg)
     dlg.show()
-    qtbot.wait(50)  # let the initial render land (it is debounced too)
+    qtbot.wait(450)  # the construction-time render lands after its debounce
+    initial_count = len(frames)
+    assert initial_count == 1, f"exactly one initial render, got {initial_count}"
 
+    # Two rapid changes inside the debounce window: the single-shot timer
+    # RESTARTS on the second change (no intermediate render fired).
     dlg.strength_spin.setValue(14)
-    dlg.strength_spin.setValue(18)  # second change inside the window: restart
-    # Exactly one timer active after the restart, ~300 ms out.
+    dlg.strength_spin.setValue(18)
     assert dlg._preview_timer.isActive()
-    qtbot.wait(500)
+    qtbot.wait(120)  # well inside the 300 ms window since the last change
+    assert len(frames) == initial_count, "no render may fire inside the window"
+    qtbot.wait(400)  # past the debounce now
 
-    # One INITIAL render + one debounced render — the rapid pair collapsed.
-    initial = 1 if frames else 0
-    assert len(frames) == initial + 1, (
-        f"two rapid changes must collapse to one debounced render "
-        f"(got {len(frames)} frames, initial={initial})"
+    assert len(frames) == initial_count + 1, (
+        f"two rapid changes must collapse to ONE debounced render "
+        f"(got {len(frames) - initial_count})"
     )
     frame = frames[-1]
     long_edge = max(frame.shape[0], frame.shape[1])

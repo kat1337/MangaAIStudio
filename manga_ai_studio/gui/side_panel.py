@@ -201,16 +201,17 @@ class CollapsibleSection(QWidget):
 
 
 class EditSection(QWidget):
-    """The Edit section body (plan 09-03, UI-05/D-08): six default-action
+    """The Edit section body (plan 09-03, UI-05/D-08): seven default-action
     buttons in a 2-column grid.
 
-    Pure relocation of proven entry points — the constructor receives the SIX
-    LIVE MainWindow QActions (Curves…, Crop… numeric dialog, Resize…, Rotate
-    90° CW / CCW / 180°) and binds each text ``QToolButton`` with
-    ``setDefaultAction``. Labels/tooltips/status-tips and the enabled-state
-    gating (``_refresh_action_states``) are inherited from the actions for
-    free; there is NO lambda wiring, NO re-created action, and NO new op
-    logic behind any button.
+    Pure relocation of proven entry points — the constructor receives the
+    SEVEN LIVE MainWindow QActions (Curves…, Crop… numeric dialog, Resize…,
+    Rotate 90° CW / CCW / 180°, and the quick-260927-gde Denoise…) and binds
+    each text ``QToolButton`` with ``setDefaultAction``.
+    Labels/tooltips/status-tips and the enabled-state gating
+    (``_refresh_action_states``) are inherited from the actions for free;
+    there is NO lambda wiring, NO re-created action, and NO new op logic
+    behind any button.
     """
 
     def __init__(
@@ -221,6 +222,7 @@ class EditSection(QWidget):
         rotate_cw_action,
         rotate_ccw_action,
         rotate_180_action,
+        denoise_action=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -234,8 +236,13 @@ class EditSection(QWidget):
         grid.setVerticalSpacing(8)
 
         # D-08 order: dialogs first (Curves…, Crop… dialog, Resize…), then the
-        # three instant rotates. The Crop TOOL (G) is NOT here — it stays a
-        # strip button (action_tool_crop); this grid binds action_crop_dialog.
+        # three instant rotates, then the quick-260927-gde Denoise… dialog.
+        # The Crop TOOL (G) is NOT here — it stays a strip button
+        # (action_tool_crop); this grid binds action_crop_dialog.
+        # ``denoise_action`` is keyword-friendly optional only for import
+        # back-compat; MainWindow ALWAYS passes it (the 7th button exists).
+        if denoise_action is None:
+            raise TypeError("EditSection requires denoise_action (the 7th button)")
         actions = [
             curves_action,
             crop_dialog_action,
@@ -243,6 +250,7 @@ class EditSection(QWidget):
             rotate_cw_action,
             rotate_ccw_action,
             rotate_180_action,
+            denoise_action,
         ]
         self.buttons: list[QToolButton] = []
         for i, act in enumerate(actions):

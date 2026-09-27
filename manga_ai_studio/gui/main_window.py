@@ -550,6 +550,7 @@ class MainWindow(QMainWindow):
             self.action_rotate_cw,
             self.action_rotate_ccw,
             self.action_rotate_180,
+            self.action_denoise,
         )
         self.section_edit = CollapsibleSection(
             "Edit",
@@ -1523,6 +1524,17 @@ class MainWindow(QMainWindow):
         self.action_resize.triggered.connect(self._on_resize)
         self.action_resize.setEnabled(False)
 
+        # quick-260927-gde: the global Denoise tool (D-3) — created beside
+        # the Curves/Resize image-op actions as a state holder (D-09 menu
+        # slimming: NO menu membership; mirrored into the Edit section).
+        self.action_denoise = QAction("Denoise\u2026", self)
+        self.action_denoise.setToolTip(
+            "Denoise the whole page with non-local means — strength, color"
+            " strength, and window parameters, with a live preview."
+        )
+        self.action_denoise.triggered.connect(self._on_denoise)
+        self.action_denoise.setEnabled(False)
+
         tools_menu = self.menuBar().addMenu("&Tools")
         tools_menu.addAction(self.action_detect_text)
         # NOTE (plan 08-05, A8): action_detect_boxes_mode is deliberately NOT
@@ -1877,6 +1889,7 @@ class MainWindow(QMainWindow):
             self.action_rotate_180,
             self.action_curves,
             self.action_resize,
+            self.action_denoise,
         ):
             act.setEnabled(page_open and not self._op_running)
         # Plan 05-07: the numeric Crop… dialog (Edit menu) — same gating as
@@ -2097,6 +2110,67 @@ class MainWindow(QMainWindow):
 
         self._apply_geometry_op(
             "curves", geometry=False, transform_fn=_transform, flash="Curves applied."
+        )
+
+    def _on_denoise(self) -> None:
+        """Edit-section Denoise… (quick-260927-gde, D-3): debounced preview.
+
+        A ``_on_curves`` clone (plan 06-05 discipline): the pre-dialog image
+        is detached with ``.copy()`` BEFORE the dialog opens; the dialog is a
+        pure collector whose debounced downscaled preview re-renders the
+        canvas through the capture-suppressed preview path (the Show Original
+        baseline stays pristine); Cancel restores the base silently; Apply
+        restores the base again (the undo "before" = the true pre-op image)
+        and commits ONE image-only geometry-free entry via
+        ``_apply_geometry_op`` — ``geometry_altered`` NOT set. Full-res
+        fastNlMeans runs ONLY here, in ``transform_fn``.
+        """
+        if self._op_running or self._current_page_index() is None:
+            return
+        from manga_ai_studio.gui.denoise_dialog import DenoiseDialog
+
+        base = self.canvas.get_image_numpy()
+        if base is None:
+            return
+        base = base.copy()
+        dialog = DenoiseDialog(
+            self,
+            page_image=base,
+            preview_callback=lambda composed: self.canvas.set_image_from_numpy_preview(
+                composed, capture_original=False
+            ),
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            # Cancel: restore the pre-dialog image exactly — silently (no
+            # undo entry, no flash). Capture-suppressed (CR-01/T-06-09): a
+            # fresh page keeps its absent baseline. No rebaseline here.
+            self.canvas.set_image_from_numpy_preview(base.copy(), capture_original=False)
+            return
+        strength, color_strength, template_window, search_window = dialog.result_values
+
+        # The dialog's debounced previews mutated the canvas — restore the
+        # detached pre-dialog base first so the undo record's before-state is
+        # the true pre-op image (the b376f8a ordering, _on_curves verbatim).
+        self.canvas.set_image_from_numpy_preview(base.copy(), capture_original=False)
+
+        def _transform():
+            return (
+                image_ops.denoise_page(
+                    base,
+                    strength,
+                    color_strength,
+                    template_window,
+                    search_window,
+                ),
+                None,
+                None,
+            )
+
+        self._apply_geometry_op(
+            "denoise",
+            geometry=False,
+            transform_fn=_transform,
+            flash="Denoise applied.",
         )
 
     def _on_resize(self) -> None:
