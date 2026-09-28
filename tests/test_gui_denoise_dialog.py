@@ -37,6 +37,29 @@ def _big_grain_page(h: int = 1200, w: int = 1600, seed: int = 5) -> np.ndarray:
 
 
 @pytest.mark.gui
+def test_denoise_dialog_theme_matches_curves_dark_qss(qtbot) -> None:
+    """Theme contract: the dialog uses the app's dark Curves-dialog QSS.
+
+    Regression pin: the executor's first clone shipped a LIGHT stylesheet
+    (#f5f3f0 background) inside the dark-themed app — labels rendered
+    light-gray-on-light-gray and were unreadable (user report, 260927-gde).
+    The QSS must stay the Curves dialog's dark palette verbatim.
+    """
+    from manga_ai_studio.gui import curves_dialog
+
+    dialog = DenoiseDialog(page_image=_big_grain_page(240, 320, seed=7), preview_callback=lambda _f: None)
+    qtbot.addWidget(dialog)
+    qss = dialog.styleSheet()
+    assert "#232328" in qss, "dialog background must be the dark chrome color"
+    assert "#f5f3f0" not in qss and "#ffffff" not in qss, "light-theme colors leaked back in"
+    # Single source of discipline: the shared rules must literally be the
+    # Curves dialog's (background + label + default-button accent).
+    for rule in ("QDialog { background: #232328; }", "QLabel { color: #e8e8ea; }",
+                 "QPushButton:default { border: 1px solid #00d4ff; }"):
+        assert rule in qss
+        assert rule in curves_dialog._DIALOG_QSS
+
+
 def test_denoise_dialog_defaults_expose_full_surface(qtbot) -> None:
     """The four spins boot at the D-4 defaults — Strength 10 (0..30), Color
     strength 10 (0..30), Template window 7 (3..15), Search window 21 (5..35)

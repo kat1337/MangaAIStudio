@@ -37,25 +37,25 @@ from manga_ai_studio.core import image_ops
 
 # D-12: the 14px Body typography QSS (CurvesDialog verbatim discipline).
 _DIALOG_QSS = """
-QDialog {
-    background: #f5f3f0;
-}
-QLabel#helper_label {
-    color: #6d6a66;
-    font-size: 12px;
+QDialog { background: #232328; }
+QLabel { color: #e8e8ea; }
+QLabel#helper_label { font-size: 12px; color: #9a9aa2; }
+QSpinBox, QDoubleSpinBox {
+    background: #2d2d33;
+    border: 1px solid #3a3a42;
+    border-radius: 2px;
+    color: #e8e8ea;
+    padding: 1px 4px;
 }
 QPushButton {
-    padding: 6px 16px;
+    background: #2d2d33;
+    border: 1px solid #3a3a42;
+    border-radius: 2px;
+    padding: 4px 12px;
+    color: #e8e8ea;
 }
-QPushButton:default {
-    border: 1px solid #d6d2cd;
-}
-QSpinBox {
-    background: #ffffff;
-    border: 1px solid #d6d2cd;
-    border-radius: 4px;
-    padding: 3px 6px;
-}
+QPushButton:hover { background: #34343c; }
+QPushButton:default { border: 1px solid #00d4ff; }
 """
 
 # The live preview renders a DOWNSCALED copy with this long edge (RESEARCH
