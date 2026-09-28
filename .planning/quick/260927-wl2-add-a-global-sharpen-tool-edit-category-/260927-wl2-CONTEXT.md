@@ -46,11 +46,29 @@ dialog + action wiring mirrors the Denoise seams at HEAD `f838e9a`.
 - Research decides the concrete implementation path + edge-mask construction;
   user ratified the algorithm class, not the numerics.
 
-### D-2: Parameter surface (OPEN — research then user ratification)
-- User: "research first." Research must explain the radius/amount/threshold
-  model, the edge-mask's own knobs (if user-exposed at all), recommend a
-  concrete dialog surface with defaults, and present it for ratification
-  BEFORE planning (same flow as 260927-gde D-4).
+### D-2: Parameter surface (RATIFIED after research — locked)
+- **Expose all 4 parameters** (user: "let's expose all 4 parameters"):
+  Amount % (QSpinBox 10–150, default 60), Radius ×0.1 px (5–25, default 8 =
+  σ0.8), Threshold levels (0–25, default 6), Edge-mask preset combo
+  Gentle/Balanced/Strong (default Balanced; floor 120/80/40). Mask
+  normalization scale + soften stay internal constants. Defaults reproduce
+  the CONTEXT ImageMagick baseline `0x0.8+0.6+0.025` exactly (RESEARCH §3).
+- `result_values = (amount_pct, radius_x10, threshold, edge_choice)` —
+  pure-int 4-tuple, Denoise carrier discipline; caller splats positionally
+  into `sharpen_page(base, *dialog.result_values)`.
+- **Color pages: LUMA-ONLY** (user: "luma-only") — compute D/gate/mask on
+  Y = 0.299R+0.587G+0.114B, add the same high-pass to all three channels;
+  grayscale auto-dispatch (max-channel-delta ≤ 1 → single-plane) transfers
+  from Denoise verbatim. No chroma fringing by construction.
+- Tooltips: Amount carries the halo rule (reduce Amount before Radius);
+  Radius = halo axis; Threshold = grain guard; Edge mask = paper protection.
+  No cost warning needed (sharpening ~113 ms full-page vs Denoise ~1.3 s).
+
+### D-5: Undo-label fix (added to scope — user ratified)
+- The research spotted that `denoise` is absent from `_undo_op_label`'s
+  known-op tuple (main_window.py:5650-5651) — Denoise undo entries fall back
+  to the generic "edit" label. In scope: add BOTH "denoise" and "sharpen"
+  so flashes read like rotate/curves/resize.
 
 ### D-3: Placement (locked)
 - Button **next to the Denoise tool**: `action_sharpen` as the Edit-section
