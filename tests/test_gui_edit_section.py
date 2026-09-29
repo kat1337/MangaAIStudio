@@ -3,14 +3,14 @@
 Covers the Task 1 contract:
 
 - The panel's FOURTH section is titled "Edit" and its body is a 2-column
-  QGridLayout of exactly SIX text QToolButtons (D-02 workflow order
+  QGridLayout of exactly EIGHT text QToolButtons (D-02 workflow order
   Detection settings → Brush → Typesetting → Edit).
 - Every button's ``defaultAction()`` IDENTITY-equals the corresponding live
   window QAction (Curves… / Crop… dialog / Resize… / Rotate CW / CCW / 180°)
   — no lambdas, no re-created actions.
 - Trigger parity: clicking a button reaches the SAME MainWindow handler the
   old menu entry invoked (spy on the handler; zero new op logic).
-- Gating parity: all six buttons start DISABLED on a fresh window and enable
+- Gating parity: all eight buttons start DISABLED on a fresh window and enable
   after a page load — inherited from ``_refresh_action_states`` through the
   default-action binding.
 
@@ -64,14 +64,14 @@ def _edit_section(window: MainWindow) -> CollapsibleSection:
 
 
 def _edit_buttons(window: MainWindow) -> list[QToolButton]:
-    """The six QToolButtons of the Edit section body, in layout order."""
+    """The eight QToolButtons of the Edit section body, in layout order."""
     body = _edit_section(window).body
     buttons = body.findChildren(QToolButton)
     return buttons
 
 
 # ===========================================================================
-# Structure — fourth section, 2-column grid of exactly six text buttons
+# Structure — fourth section, 2-column grid of exactly eight text buttons
 # ===========================================================================
 
 
@@ -99,17 +99,19 @@ def test_edit_section_is_fourth_in_workflow_order(qtbot, tmp_path) -> None:
 
 
 @pytest.mark.gui
-def test_edit_body_is_two_column_grid_of_six_text_buttons(qtbot, tmp_path) -> None:
-    """The Edit body lays out EXACTLY SEVEN QToolButtons in a 2-column grid,
+def test_edit_body_is_two_column_grid_of_eight_text_buttons(qtbot, tmp_path) -> None:
+    """The Edit body lays out EXACTLY EIGHT QToolButtons in a 2-column grid,
     each rendered text-only (labels come from the actions).
 
-    quick-260927-gde: honest contract update — the Denoise… tool joins as the
-    7th button (D-08 order keeps dialogs first; Denoise… trails the rotates)."""
+    quick-260927-gde: the Denoise… tool joined as the 7th button (D-08 order
+    keeps dialogs first; Denoise… trails the rotates).
+    quick-260927-wl2: honest contract update — the Sharpen… tool joins as the
+    8th button, trailing Denoise…."""
     window = _window(qtbot, tmp_path)
 
     body = _edit_section(window).body
     buttons = _edit_buttons(window)
-    assert len(buttons) == 7, f"expected 7 buttons, found {len(buttons)}"
+    assert len(buttons) == 8, f"expected 8 buttons, found {len(buttons)}"
 
     grids = body.findChildren(QGridLayout)
     assert len(grids) == 1, "the Edit body should own exactly one QGridLayout"
@@ -123,7 +125,8 @@ def test_edit_body_is_two_column_grid_of_six_text_buttons(qtbot, tmp_path) -> No
         row, col, _, _ = grid.getItemPosition(idx)
         rows.add(row)
         cols.add(col)
-    # 2-column grid over four rows.
+    # 2-column grid: 8 buttons pack into rows 0..3 (i // 2 -> 4 full rows;
+    # a 5th row would require a 9th button).
     assert cols == {0, 1}
     assert rows == {0, 1, 2, 3}
     for btn in buttons:
@@ -148,6 +151,7 @@ def test_buttons_default_action_identity(qtbot, tmp_path) -> None:
         window.action_rotate_ccw,
         window.action_rotate_180,
         window.action_denoise,
+        window.action_sharpen,
     ]
     bound = [btn.defaultAction() for btn in _edit_buttons(window)]
     assert bound == expected
@@ -351,18 +355,20 @@ def test_slimmed_actions_carry_no_shortcuts(qtbot, tmp_path) -> None:
 
 
 @pytest.mark.gui
-def test_all_six_buttons_start_disabled_then_follow_gating(
+def test_all_eight_buttons_start_disabled_then_follow_gating(
     qtbot, tmp_path
 ) -> None:
-    """With no page open all seven default-action buttons are disabled;
+    """With no page open all eight default-action buttons are disabled;
     after a page load (and _refresh_action_states) they enable — gating is
     inherited, no button-side mirror code exists.
 
     quick-260927-gde: the Denoise… button's gating parity rides the SAME
-    ``page_open and not self._op_running`` loop as Curves/Resize (D-3)."""
+    ``page_open and not self._op_running`` loop as Curves/Resize (D-3).
+    quick-260927-wl2: honest update — eight buttons now; the ``_op_running``
+    gating probe lives on the Sharpen… button (the newest sibling)."""
     window = _window(qtbot, tmp_path)
     buttons = _edit_buttons(window)
-    assert len(buttons) == 7
+    assert len(buttons) == 8
 
     for btn in buttons:
         assert not btn.isEnabled(), f"{btn.text()} should start disabled"
@@ -371,18 +377,18 @@ def test_all_six_buttons_start_disabled_then_follow_gating(
     for btn in _edit_buttons(loaded):
         assert btn.isEnabled(), f"{btn.text()} should enable after page load"
 
-    # Denoise gates identically while an async op runs.
+    # Sharpen gates identically while an async op runs.
     loaded._op_running = True
     loaded._refresh_action_states()
-    denoise_btn = next(
+    sharpen_btn = next(
         btn
         for btn in _edit_buttons(loaded)
-        if btn.defaultAction() is loaded.action_denoise
+        if btn.defaultAction() is loaded.action_sharpen
     )
-    assert not denoise_btn.isEnabled()
+    assert not sharpen_btn.isEnabled()
     loaded._op_running = False
     loaded._refresh_action_states()
-    assert denoise_btn.isEnabled()
+    assert sharpen_btn.isEnabled()
 
 
 # ===========================================================================
@@ -432,3 +438,52 @@ def test_denoise_button_click_reaches_on_denoise(
     denoise_btn.click()
     QApplication.processEvents()
     assert calls == ["denoise"]
+
+
+# ===========================================================================
+# quick-260927-wl2 — the 8th button: Sharpen…
+# ===========================================================================
+
+
+@pytest.mark.gui
+def test_sharpen_button_default_action_is_action_sharpen(qtbot, tmp_path) -> None:
+    """The Sharpen… button's ``defaultAction()`` IDENTITY-equals the live
+    ``window.action_sharpen`` (setDefaultAction binding — enablement/tooltip
+    inheritance is free, the 09-03 contract)."""
+    window = _window(qtbot, tmp_path)
+
+    sharpen_btn = next(
+        btn
+        for btn in _edit_buttons(window)
+        if btn.defaultAction() is not None
+        and btn.defaultAction().text() == "Sharpen\u2026"
+    )
+    assert sharpen_btn.defaultAction() is window.action_sharpen
+    assert window.action_sharpen.text() == "Sharpen\u2026"
+
+
+@pytest.mark.gui
+def test_sharpen_button_click_reaches_on_sharpen(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Clicking the Sharpen… button invokes the same ``_on_sharpen`` handler
+    the action's triggered signal carries (spy on the class method BEFORE the
+    window is constructed; the dialog is monkeypatched away — no native
+    modal loop)."""
+    calls: list[str] = []
+
+    def spy(self) -> None:  # pragma: no cover - replaced wholesale below
+        calls.append("sharpen")
+
+    monkeypatch.setattr(MainWindow, "_on_sharpen", spy)
+    window = _window_with_page(qtbot, tmp_path)
+
+    sharpen_btn = next(
+        btn
+        for btn in _edit_buttons(window)
+        if btn.defaultAction() is window.action_sharpen
+    )
+    assert sharpen_btn.isEnabled()
+    sharpen_btn.click()
+    QApplication.processEvents()
+    assert calls == ["sharpen"]

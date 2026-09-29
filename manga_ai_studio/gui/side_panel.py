@@ -223,6 +223,7 @@ class EditSection(QWidget):
         rotate_ccw_action,
         rotate_180_action,
         denoise_action=None,
+        sharpen_action=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -236,13 +237,17 @@ class EditSection(QWidget):
         grid.setVerticalSpacing(8)
 
         # D-08 order: dialogs first (Curves…, Crop… dialog, Resize…), then the
-        # three instant rotates, then the quick-260927-gde Denoise… dialog.
+        # three instant rotates, then the quick-260927-gde Denoise… dialog,
+        # then the quick-260927-wl2 Sharpen… dialog.
         # The Crop TOOL (G) is NOT here — it stays a strip button
         # (action_tool_crop); this grid binds action_crop_dialog.
-        # ``denoise_action`` is keyword-friendly optional only for import
-        # back-compat; MainWindow ALWAYS passes it (the 7th button exists).
+        # ``denoise_action``/``sharpen_action`` are keyword-friendly optional
+        # only for import back-compat; MainWindow ALWAYS passes them (the
+        # 7th and 8th buttons exist).
         if denoise_action is None:
             raise TypeError("EditSection requires denoise_action (the 7th button)")
+        if sharpen_action is None:
+            raise TypeError("EditSection requires sharpen_action (the 8th button)")
         actions = [
             curves_action,
             crop_dialog_action,
@@ -251,6 +256,7 @@ class EditSection(QWidget):
             rotate_ccw_action,
             rotate_180_action,
             denoise_action,
+            sharpen_action,
         ]
         self.buttons: list[QToolButton] = []
         for i, act in enumerate(actions):

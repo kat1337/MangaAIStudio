@@ -551,6 +551,7 @@ class MainWindow(QMainWindow):
             self.action_rotate_ccw,
             self.action_rotate_180,
             self.action_denoise,
+            self.action_sharpen,
         )
         self.section_edit = CollapsibleSection(
             "Edit",
@@ -1535,6 +1536,19 @@ class MainWindow(QMainWindow):
         self.action_denoise.triggered.connect(self._on_denoise)
         self.action_denoise.setEnabled(False)
 
+        # quick-260927-wl2: the global Sharpen tool — created beside the
+        # Denoise image-op action as a state holder (D-09 menu slimming:
+        # NO menu membership; mirrored into the Edit section as the 8th
+        # button).
+        self.action_sharpen = QAction("Sharpen\u2026", self)
+        self.action_sharpen.setToolTip(
+            "Sharpen the whole page with edge-masked unsharp masking —"
+            " amount, radius, threshold, and paper protection, with a live"
+            " preview."
+        )
+        self.action_sharpen.triggered.connect(self._on_sharpen)
+        self.action_sharpen.setEnabled(False)
+
         tools_menu = self.menuBar().addMenu("&Tools")
         tools_menu.addAction(self.action_detect_text)
         # NOTE (plan 08-05, A8): action_detect_boxes_mode is deliberately NOT
@@ -1890,6 +1904,7 @@ class MainWindow(QMainWindow):
             self.action_curves,
             self.action_resize,
             self.action_denoise,
+            self.action_sharpen,
         ):
             act.setEnabled(page_open and not self._op_running)
         # Plan 05-07: the numeric Crop… dialog (Edit menu) — same gating as
@@ -2171,6 +2186,63 @@ class MainWindow(QMainWindow):
             geometry=False,
             transform_fn=_transform,
             flash="Denoise applied.",
+        )
+
+    def _on_sharpen(self) -> None:
+        """Edit-section Sharpen… (quick-260927-wl2): debounced preview.
+
+        A ``_on_denoise`` clone (the 260927-gde discipline): the pre-dialog
+        image is detached with ``.copy()`` BEFORE the dialog opens; the
+        dialog is a pure collector whose debounced downscaled preview
+        re-renders the canvas through the capture-suppressed preview path
+        (the Show Original baseline stays pristine); Cancel restores the
+        base silently; Apply restores the base again (the undo "before" =
+        the true pre-op image) and commits ONE image-only geometry-free
+        entry via ``_apply_geometry_op`` — ``geometry_altered`` NOT set.
+        Full-res edge-masked USM runs ONLY here, in ``transform_fn``.
+        """
+        if self._op_running or self._current_page_index() is None:
+            return
+        from manga_ai_studio.gui.sharpen_dialog import SharpenDialog
+
+        base = self.canvas.get_image_numpy()
+        if base is None:
+            return
+        base = base.copy()
+        dialog = SharpenDialog(
+            self,
+            page_image=base,
+            preview_callback=lambda composed: self.canvas.set_image_from_numpy_preview(
+                composed, capture_original=False
+            ),
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            # Cancel: restore the pre-dialog image exactly — silently (no
+            # undo entry, no flash). Capture-suppressed (CR-01/T-06-09): a
+            # fresh page keeps its absent baseline. No rebaseline here.
+            self.canvas.set_image_from_numpy_preview(base.copy(), capture_original=False)
+            return
+        amount_pct, radius_x10, threshold, edge_choice = dialog.result_values
+
+        # The dialog's debounced previews mutated the canvas — restore the
+        # detached pre-dialog base first so the undo record's before-state is
+        # the true pre-op image (the b376f8a ordering, _on_denoise verbatim).
+        self.canvas.set_image_from_numpy_preview(base.copy(), capture_original=False)
+
+        def _transform():
+            return (
+                image_ops.sharpen_page(
+                    base, amount_pct, radius_x10, threshold, edge_choice
+                ),
+                None,
+                None,
+            )
+
+        self._apply_geometry_op(
+            "sharpen",
+            geometry=False,
+            transform_fn=_transform,
+            flash="Sharpen applied.",
         )
 
     def _on_resize(self) -> None:
@@ -5647,7 +5719,7 @@ class MainWindow(QMainWindow):
             # Plan 07-05 (D-10/D-16): the recorded style-op names ARE the
             # labels (surface 13 extended op set — "Undo: style change").
             return kind_or_op
-        if kind_or_op in ("rotate", "crop", "curves", "resize"):
+        if kind_or_op in ("rotate", "crop", "curves", "resize", "denoise", "sharpen"):
             return kind_or_op
         if kind_or_op == "mask":
             return "mask edit"

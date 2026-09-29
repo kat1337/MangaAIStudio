@@ -380,3 +380,166 @@ def test_on_denoise_apply_passes_result_values_to_denoise_page(
     assert seen == [(13, 9, 5, 15)], (
         "the dialog's four values must reach denoise_page positionally"
     )
+
+
+# ===========================================================================
+# quick-260927-wl2 — the global Sharpen tool (_on_sharpen handler)
+# ===========================================================================
+
+
+def _fake_sharpen_exec(values: tuple):
+    """A SharpenDialog.exec replacement: stores fixed result_values +
+    accepts (the DenoiseDialog _fake_exec pattern)."""
+
+    def _exec(dlg):
+        dlg.result_values = values
+        return QDialog.DialogCode.Accepted
+
+    return _exec
+
+
+@pytest.mark.gui
+def test_on_sharpen_apply_pushes_one_image_only_entry(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Apply commits ONE image-only geometry-free entry (the _on_denoise
+    contract): mask/boxes untouched, geometry_altered NOT set, the
+    'Sharpen applied.' flash, and the post-op D-14 re-baseline."""
+    from manga_ai_studio.gui.sharpen_dialog import SharpenDialog
+
+    window = _window_with_page(qtbot, tmp_path)
+    pre = window.canvas.get_image_numpy().copy()
+    mask_bin, _box = _seed_mask_and_box(window)
+
+    monkeypatch.setattr(
+        SharpenDialog, "exec", _fake_sharpen_exec((60, 8, 6, 1))
+    )
+    window._on_sharpen()
+    QApplication.processEvents()
+
+    now = window.canvas.get_image_numpy()
+    assert now.shape == pre.shape
+    # Geometry-free: mask + boxes untouched.
+    assert np.array_equal(mask_to_numpy_binary(window.canvas.get_mask()), mask_bin)
+    assert window.canvas.boxes_snapshot()[0].box.as_tuple == (30, 10, 50, 20)
+    # ONE image-only entry.
+    assert len(window.history._image_undo) == 1
+    assert len(window.history._mask_undo) == 0
+    assert len(window.history._boxes_undo) == 0
+    assert window.image_files[0].geometry_altered is False
+    assert "Sharpen applied." in window.status_bar_left.text()
+    # Show Original re-baselines to the post-op image (D-14).
+    assert np.array_equal(window.canvas._original_image_numpy, now)
+
+    # ONE Ctrl+Z restores the pre-dialog image byte-identical.
+    window.on_undo()
+    QApplication.processEvents()
+    assert np.array_equal(window.canvas.get_image_numpy(), pre)
+    assert not window.history.can_undo()
+
+
+@pytest.mark.gui
+def test_on_sharpen_cancel_restores_base_silently(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Cancel: the pre-dialog pixels are restored capture-suppressed and
+    ZERO undo entries exist (no flash either)."""
+    from manga_ai_studio.gui.sharpen_dialog import SharpenDialog
+
+    window = _window_with_page(qtbot, tmp_path)
+    pre = window.canvas.get_image_numpy().copy()
+    # Baseline absent on a fresh folder-load page (the CR-01 state).
+    assert window.canvas._original_image_numpy is None
+
+    def _reject_exec(dlg):
+        dlg.amount_spin.setValue(150)  # preview would mutate mid-dialog
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(SharpenDialog, "exec", _reject_exec)
+    window._on_sharpen()
+    QApplication.processEvents()
+
+    assert np.array_equal(window.canvas.get_image_numpy(), pre)
+    assert not window.history.can_undo()
+    assert "Sharpen applied." not in window.status_bar_left.text()
+    # Capture-suppressed: the fresh-page baseline is still absent.
+    assert window.canvas._original_image_numpy is None
+
+
+@pytest.mark.gui
+def test_on_sharpen_gated_without_page_or_during_op(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Early return when no page is open or an async op is running — the
+    action AND the handler are both dark (the _on_denoise gate clone)."""
+    from manga_ai_studio.gui.sharpen_dialog import SharpenDialog
+
+    calls: list = []
+    monkeypatch.setattr(
+        SharpenDialog,
+        "exec",
+        lambda dlg: calls.append(1) or QDialog.DialogCode.Accepted,
+    )
+
+    pm = ProfileManager(tmp_path / "cfg-empty-sharpen")
+    window = MainWindow(pm)
+    qtbot.addWidget(window)
+    assert not window.action_sharpen.isEnabled()
+    window._on_sharpen()
+    assert calls == []
+
+    window2 = _window_with_page(qtbot, tmp_path)
+    window2._op_running = True
+    window2._refresh_action_states()
+    assert not window2.action_sharpen.isEnabled()
+    window2._on_sharpen()
+    assert calls == []
+
+
+@pytest.mark.gui
+def test_on_sharpen_apply_passes_result_values_to_sharpen_page(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """The D-2 positional passthrough pin: the transform_fn hands EXACTLY
+    the dialog's four result_values to ``core.image_ops.sharpen_page``
+    positionally — ``(base, amount_pct, radius_x10, threshold,
+    edge_choice)``."""
+    import manga_ai_studio.gui.main_window as mw
+
+    window = _window_with_page(qtbot, tmp_path)
+    seen: list[tuple] = []
+    real_sharpen_page = mw.image_ops.sharpen_page
+
+    def _spy_sharpen_page(image_rgb, amount_pct, radius_x10, threshold, edge_choice):
+        seen.append((amount_pct, radius_x10, threshold, edge_choice))
+        return real_sharpen_page(
+            image_rgb, amount_pct, radius_x10, threshold, edge_choice
+        )
+
+    monkeypatch.setattr(mw.image_ops, "sharpen_page", _spy_sharpen_page)
+    monkeypatch.setattr(
+        __import__(
+            "manga_ai_studio.gui.sharpen_dialog", fromlist=["SharpenDialog"]
+        ).SharpenDialog,
+        "exec",
+        _fake_sharpen_exec((90, 12, 4, 1)),
+    )
+    window._on_sharpen()
+    QApplication.processEvents()
+
+    assert seen == [(90, 12, 4, 1)], (
+        "the dialog's four values must reach sharpen_page positionally"
+    )
+
+
+@pytest.mark.gui
+def test_undo_op_label_knows_denoise_and_sharpen(qtbot, tmp_path) -> None:
+    """D-5: ``_undo_op_label``'s known-op tuple carries BOTH 'denoise' and
+    'sharpen' — neither op's undo flash falls back to the generic 'edit'
+    label ('crop' stays a known op too)."""
+    pm = ProfileManager(tmp_path / "cfg-undo-label")
+    window = MainWindow(pm)
+    qtbot.addWidget(window)
+    assert window._undo_op_label("denoise") == "denoise"
+    assert window._undo_op_label("sharpen") == "sharpen"
+    assert window._undo_op_label("crop") == "crop"
