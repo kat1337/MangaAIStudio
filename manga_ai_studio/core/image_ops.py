@@ -48,6 +48,7 @@ Security:
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -809,3 +810,112 @@ def denoise_inpaint_region(
     out = arr.copy()
     out[cy1:cy2, cx1:cx2] = blended
     return out, (int(cx1), int(cy1), int(cx2 - cx1), int(cy2 - cy1))
+
+
+# ---------------------------------------------------------------------------
+# Sharpen (quick-260927-wl2) — edge-masked, thresholded unsharp masking
+# ---------------------------------------------------------------------------
+
+# The edge-mask floor band (RESEARCH §1.3): a Scharr magnitude of the BLURRED
+# image below `floor` is grain, not edge. Measured on scan-like pages:
+# grain-only flat regions peak at ScharrMag p99 ≈ 115 while true ink edges
+# reach ≳1400 at p90 — so Gentle(120)/Balanced(80)/Strong(40) separate the
+# two populations. The floor is the ONE real knob (exposed via the dialog's
+# edge-mask combo); scale + soften stay internal constants.
+_SHARPEN_EDGE_FLOORS = (120.0, 80.0, 40.0)  # Gentle / Balanced / Strong
+_SHARPEN_MASK_SCALE = 160.0
+_SHARPEN_MASK_SOFTEN_SIGMA = 1.0
+
+
+def sharpen_page(
+    image_rgb: np.ndarray,
+    amount_pct: int,
+    radius_x10: int,
+    threshold: int,
+    edge_choice: int,
+) -> np.ndarray:
+    """Whole-image sharpen — the global Sharpen tool's math (quick-260927-wl2
+    D-1, RESEARCH §1.1): edge-masked, thresholded unsharp masking composed
+    manually in cv2 (PIL.UnsharpMask cannot express the edge mask, RESEARCH
+    §1.2).
+
+    POSITIONAL CONTRACT: the signature is exactly
+    ``(image_rgb, amount_pct, radius_x10, threshold, edge_choice)`` — the GUI
+    splats ``sharpen_page(base, *dialog.result_values)`` where
+    ``result_values = (amount_pct, radius_x10, threshold, edge_choice)``.
+
+    Pipeline (float32 intermediates throughout — numpy uint8 arithmetic
+    WRAPS, so every compose happens in float and the result is clipped to
+    [0, 255] BEFORE the uint8 cast, RESEARCH §5.4):
+    ``G = GaussianBlur(I, sigma = radius_x10 / 10)``; ``D = I - G``;
+    ``M = clip((ScharrMag(G) - floor) / 160, 0, 1)`` softened by a σ1.0
+    blur (the ``fade_mask_edges`` Gaussian-soften precedent); the threshold
+    is ImageMagick's all-or-nothing pixel gate ``|D| >= threshold`` at
+    integer levels; ``hp = (amount_pct / 100) * M * where(gate, D, 0)``;
+    ``out = clip(I + hp, 0, 255)``. Color pages take the LUMA-ONLY path
+    (D-2): D, gate, and mask are computed on ``Y = 0.299R + 0.587G + 0.114B``
+    and the SAME high-pass is added to all three channels — no chroma
+    fringing by construction. Channel-identical pages (max channel delta
+    <= 1, ``_page_is_grayscale``) auto-dispatch to the single-plane pipeline
+    and restack to (H, W, 3) — the canvas contract.
+
+    Identity short-circuits: ``amount_pct == 0`` (after clamping at 0) or
+    ``radius_x10 <= 0`` return an unchanged ``arr.copy()``. The input is
+    NEVER mutated; a fresh contiguous uint8 (H, W, 3) array is returned
+    (the shape contract raises ValueError otherwise).
+    """
+    arr = _denoise_entry(image_rgb)
+    amount_pct = max(0, int(amount_pct))
+    if amount_pct == 0 or int(radius_x10) <= 0:
+        return arr.copy()
+
+    h_img, w_img = arr.shape[:2]
+    floor = _SHARPEN_EDGE_FLOORS[
+        min(max(int(edge_choice), 0), len(_SHARPEN_EDGE_FLOORS) - 1)
+    ]
+    amount = amount_pct / 100.0
+    sigma = int(radius_x10) / 10.0
+
+    def _sharpen_plane(plane_f32: np.ndarray) -> np.ndarray:
+        """The locked USM compose on one float32 plane (RESEARCH §1.1)."""
+        g = cv2.GaussianBlur(plane_f32, (0, 0), sigmaX=sigma)
+        d = plane_f32 - g
+        gate = np.abs(d) >= float(threshold)
+        # Edge mask of the BLURRED image: Scharr gradient magnitude
+        # (ksize=-1 == the 3x3 Scharr kernel), floored, normalized,
+        # softened — grain stays near zero while real edges reach 1.0.
+        sx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=-1)
+        sy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=-1)
+        mag = cv2.magnitude(sx, sy)
+        m = np.clip((mag - floor) / _SHARPEN_MASK_SCALE, 0.0, 1.0)
+        m = cv2.GaussianBlur(
+            m, (0, 0), sigmaX=_SHARPEN_MASK_SOFTEN_SIGMA
+        )
+        return amount * m * np.where(gate, d, 0.0)
+
+    if _page_is_grayscale(arr):
+        plane_f32 = arr[..., 0].astype(np.float32)
+        hp = _sharpen_plane(plane_f32)
+        out8 = np.clip(plane_f32 + hp, 0.0, 255.0).astype(np.uint8)
+        return np.ascontiguousarray(np.stack([out8, out8, out8], axis=-1))
+
+    # Color path is LUMA-ONLY (D-2): the high-pass is derived from the
+    # Rec.601 luma and added IDENTICALLY to all three channels — chroma
+    # deltas are preserved to the rounding of the shared cast.
+    y = (
+        0.299 * arr[..., 0].astype(np.float32)
+        + 0.587 * arr[..., 1].astype(np.float32)
+        + 0.114 * arr[..., 2].astype(np.float32)
+    )
+    hp = _sharpen_plane(y)
+    out = np.clip(arr.astype(np.float32) + hp[..., None], 0.0, 255.0).astype(
+        np.uint8
+    )
+    # m-2 (260927-gde review) discipline: the canvas (H, W, 3) contract is a
+    # runtime guarantee, not a debug aid — assert is stripped under -O, raise.
+    if out.shape != (h_img, w_img, 3):
+        raise ValueError(
+            f"sharpen returned wrong canvas shape: {out.shape}"
+            f" != {(h_img, w_img, 3)}"
+        )
+    return np.ascontiguousarray(out)

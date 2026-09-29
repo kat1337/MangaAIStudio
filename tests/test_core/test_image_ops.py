@@ -921,3 +921,244 @@ def test_denoise_inpaint_region_colored_flag_threads_to_vendor() -> None:
     )
     # Inputs untouched by both runs.
     assert page.dtype == np.uint8
+
+
+# ===========================================================================
+# quick-260927-wl2 — sharpen (Task 1): edge-masked, thresholded USM
+# ===========================================================================
+#
+# sharpen_page is a manual cv2 compose (RESEARCH §1.1/D-1 — PIL.UnsharpMask
+# cannot express the edge mask): G = GaussianBlur(I, sigma), D = I - G,
+# M = clip((ScharrMag(G) - floor)/160, 0, 1) softened by sigma 1.0,
+# gate = |D| >= T, sharp = clip(I + a*M*(gate ? D : 0), 0, 255). Fixtures are
+# small (<= 320 px) seeded synthetic pages so the battery stays fast; every
+# assertion works on measured pixel deltas (never on internals), the inputs
+# are never mutated, and the harness pins the byte-identity / liveness pair
+# that kills both a trivially-noop and an unmasked-over-sharpen implementation.
+
+
+def _flat_page(size: int, value: int) -> np.ndarray:
+    """A flat (H, W, 3) uint8 page at a single level (channel-identical)."""
+    return np.full((size, size, 3), value, dtype=np.uint8)
+
+
+def _ink_step_page(
+    paper: int = 232, ink: int = 100, size: int = 128
+) -> np.ndarray:
+    """An ink block on paper — the local-contrast / halo fixture.
+
+    The ink square occupies the central third (with the probes at
+    ``mid -+ 8`` staying comfortably on their own side); both sides are FLAT
+    so the pre-op step height and the post-op rim overshoot are exactly
+    measurable. Channel-identical (grayscale auto-dispatch applies — fine:
+    the step contracts under test are channel-agnostic).
+    """
+    page = _flat_page(size, paper)
+    y0 = size // 3
+    page[y0 : size - y0, y0 : size - y0, :] = ink
+    return page
+
+
+def _grain_fixture(lo: int, hi: int, size: int = 320, seed: int = 12345) -> np.ndarray:
+    """A seeded uniform-grain flat page, channel-identical (grayscale path)."""
+    rng = np.random.default_rng(seed)
+    plane = rng.integers(lo, hi, (size, size)).astype(np.uint8)
+    return np.stack([plane, plane, plane], axis=-1)
+
+
+@pytest.mark.unit
+def test_sharpen_gate_below_threshold_leaves_grain_byte_identical() -> None:
+    """The threshold gate is the grain guard: a +-5-level-grain flat page at
+    the dialog defaults (60, 8, 6, Balanced) comes back BYTE-IDENTICAL —
+    |D| only brushes T on isolated pixels, and there the softened edge mask
+    is ~0.1 (mag ~87 vs floor 80), so a*M*|D| rounds to <= half a level.
+    The SAME fixture with threshold 0 changes pixels (liveness — a
+    trivially-noop implementation must not pass)."""
+    page = _grain_fixture(205, 216)
+    snapshot = page.copy()
+
+    out_default = image_ops.sharpen_page(page, 60, 8, 6, 1)
+    assert out_default.dtype == np.uint8 and out_default.shape == page.shape
+    assert np.array_equal(out_default, page), (
+        "sub-threshold grain must survive the defaults byte-identical "
+        "(the threshold gate is the grain guard)"
+    )
+
+    out_live = image_ops.sharpen_page(page, 60, 8, 0, 1)
+    changed = int((out_live != page).any(axis=-1).sum())
+    assert changed > 0, "threshold 0 must let the grain through (liveness)"
+
+    assert np.array_equal(page, snapshot), "input must be untouched"
+
+
+@pytest.mark.unit
+def test_sharpen_raises_local_contrast_on_ink_step() -> None:
+    """The USM's reason to exist: across a paper(232)-ink(100) boundary the
+    post-op |paper - ink| delta STRICTLY EXCEEDS the pre-op step height
+    (132) — unsharp masking steepens the transition."""
+    page = _ink_step_page()
+    out = image_ops.sharpen_page(page, 60, 8, 6, 1)
+    assert out.dtype == np.uint8 and out.shape == page.shape
+
+    size = page.shape[0]
+    mid = size // 2
+    y0 = size // 3  # the ink block spans [y0, size - y0) on BOTH axes
+    paper_before = int(page[mid, y0 - 6, 0])  # flat paper left of the ink
+    ink_before = int(page[mid, y0 + 6, 0])  # flat ink inside the block
+    pre_step = abs(paper_before - ink_before)
+    assert pre_step == 132
+
+    # Post-op: take the extreme delta actually present across the boundary
+    # row (the sharpened rim) — it must strictly exceed the pre-op step.
+    row_in = np.abs(out[mid, :, 0].astype(np.int16) - ink_before)
+    row_out = np.abs(out[mid, :, 0].astype(np.int16) - paper_before)
+    post_delta = int(max(row_in.max(), row_out.max()))
+    assert post_delta > pre_step, (
+        f"local contrast must rise across the boundary: {post_delta} vs {pre_step}"
+    )
+
+
+@pytest.mark.unit
+def test_sharpen_leaves_screentone_flat_within_two_levels() -> None:
+    """"Screentones are artwork" (CONTEXT damage-table): a +-4-level-grain
+    flat region under the dialog defaults changes every pixel by <= 2 levels
+    — the tool must not grind down halftone grain."""
+    page = _grain_fixture(228, 237, size=256)
+    out = image_ops.sharpen_page(page, 60, 8, 6, 1)
+
+    delta = np.abs(out.astype(np.int16) - page.astype(np.int16))
+    assert int(delta.max()) <= 2, (
+        f"screentone grain must move <= 2 levels at defaults, got {int(delta.max())}"
+    )
+
+
+@pytest.mark.unit
+def test_sharpen_halo_overshoot_bounded_by_amount_times_step() -> None:
+    """RESEARCH 5.3's overshoot bound: the sharpened rim may overshoot the
+    flat levels on EITHER side of the ink step by at most a*step + 1 =
+    0.6*132 + 1 levels (the halo stays proportional to the Amount)."""
+    page = _ink_step_page()
+    out = image_ops.sharpen_page(page, 60, 8, 6, 1)
+
+    paper, ink = 232, 100
+    mid = page.shape[0] // 2
+    row = out[mid, :, 0].astype(np.int16)
+    overshoot = int(max(row.max() - paper, ink - row.min()))
+    bound = 0.6 * 132 + 1
+    assert overshoot <= bound, (
+        f"rim overshoot {overshoot} exceeds the a*step+1 bound {bound}"
+    )
+
+
+@pytest.mark.unit
+def test_sharpen_grayscale_restack_matches_single_plane() -> None:
+    """A channel-identical page auto-dispatches to the single-plane pipeline
+    and restacks: all three output channels are IDENTICAL and the (H, W, 3)
+    result equals np.stack([out[..., 0]] * 3, axis=-1) (restack
+    byte-faithfulness — the canvas contract)."""
+    page = _grain_fixture(190, 230, size=96)
+    out = image_ops.sharpen_page(page, 60, 8, 6, 1)
+
+    assert out.dtype == np.uint8 and out.shape == page.shape
+    assert np.array_equal(out[..., 0], out[..., 1])
+    assert np.array_equal(out[..., 0], out[..., 2])
+    assert np.array_equal(out, np.stack([out[..., 0]] * 3, axis=-1))
+
+
+@pytest.mark.unit
+def test_sharpen_color_path_is_luma_only_chroma_deltas_unchanged() -> None:
+    """D-2 luma-only color path: on R = ink-step plane, G = R - 30,
+    B = R - 60 (constant chroma deltas, no clipping), the SAME high-pass is
+    added to all three channels — |(R-G) - (R'-G')| <= 1 and
+    |(R-B) - (R'-B')| <= 1 everywhere (no chroma fringing, by construction)."""
+    plane = _ink_step_page(paper=220, ink=100, size=96)[..., 0]
+    r = plane.astype(np.int16)
+    page = np.stack(
+        [
+            plane,
+            np.clip(r - 30, 0, 255).astype(np.uint8),
+            np.clip(r - 60, 0, 255).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    assert not image_ops._page_is_grayscale(
+        np.ascontiguousarray(page, dtype=np.uint8)
+    ), "fixture must exercise the COLOR path (channel spread > 1)"
+
+    out = image_ops.sharpen_page(page, 60, 8, 6, 1)
+    r2 = out[..., 0].astype(np.int16)
+    g2 = out[..., 1].astype(np.int16)
+    b2 = out[..., 2].astype(np.int16)
+
+    rg_drift = np.abs((r - page[..., 1].astype(np.int16)) - (r2 - g2))
+    rb_drift = np.abs((r - page[..., 2].astype(np.int16)) - (r2 - b2))
+    assert int(rg_drift.max()) <= 1, (
+        f"R-G chroma delta drifted by {int(rg_drift.max())} levels"
+    )
+    assert int(rb_drift.max()) <= 1, (
+        f"R-B chroma delta drifted by {int(rb_drift.max())} levels"
+    )
+
+
+@pytest.mark.unit
+def test_sharpen_amount_zero_or_radius_zero_is_identity() -> None:
+    """Identity short-circuits: amount_pct == 0 and radius_x10 <= 0 both
+    return values equal to the input AND a NEW array object (never the
+    input itself — the copy contract)."""
+    page = _grain_fixture(180, 240, size=64)
+    snapshot = page.copy()
+
+    out_amount0 = image_ops.sharpen_page(page, 0, 8, 6, 1)
+    assert np.array_equal(out_amount0, page)
+    assert out_amount0 is not page, "amount 0 must still return a copy"
+
+    out_radius0 = image_ops.sharpen_page(page, 60, 0, 6, 1)
+    assert np.array_equal(out_radius0, page)
+    assert out_radius0 is not page, "radius 0 must still return a copy"
+
+    assert np.array_equal(page, snapshot), "input must be untouched"
+
+
+@pytest.mark.unit
+def test_sharpen_clips_before_cast_no_uint8_wrap() -> None:
+    """Clip-before-cast (RESEARCH 5.4): paper saturated at 255 with an ink
+    block never wraps dark (the paper side stays >= 200) and a 0-level ink
+    side never wraps bright (stays <= 1) — uint8 arithmetic must never see
+    the pre-cast overshoot."""
+    paper_block = _ink_step_page(paper=255, ink=100, size=64)
+    ink_block = _ink_step_page(paper=200, ink=0, size=64)
+
+    # Probe slices anchored to the block geometry (y0 = size // 3, the block
+    # spans [y0, size - y0)): the paper samples stay on the flat paper half,
+    # the ink samples sit >= 4 px deep inside the block — clear of the rim
+    # halo, which is exactly where the overshoot may legally reach.
+    out_paper = image_ops.sharpen_page(paper_block, 60, 8, 6, 1)
+    mid = 32
+    y0 = 64 // 3
+    paper_row = out_paper[mid, : y0 - 4, 0].astype(np.int16)
+    assert int(paper_row.max()) <= 255, "output must stay within uint8"
+    assert int(paper_row.min()) >= 200, (
+        f"saturated paper side wrapped dark: min {int(paper_row.min())}"
+    )
+
+    out_ink = image_ops.sharpen_page(ink_block, 60, 8, 6, 1)
+    ink_row = out_ink[mid, y0 + 4 : 64 - y0 - 4, 0].astype(np.int16)
+    assert int(ink_row.min()) >= 0
+    assert int(ink_row.max()) <= 1, (
+        f"0-level ink side wrapped bright: max {int(ink_row.max())}"
+    )
+
+
+@pytest.mark.unit
+def test_sharpen_never_mutates_input_and_rejects_bad_shape() -> None:
+    """The (H, W, 3) canvas contract: a (H, W) plane raises ValueError, and
+    a successful call leaves the input byte-identical (worker-boundary
+    discipline — inputs are never mutated)."""
+    page = _grain_fixture(190, 230, size=64)
+    snapshot = page.copy()
+    out = image_ops.sharpen_page(page, 60, 8, 6, 1)
+    assert out.dtype == np.uint8
+    assert np.array_equal(page, snapshot), "input must be untouched"
+
+    with pytest.raises(ValueError):
+        image_ops.sharpen_page(np.zeros((10, 10), dtype=np.uint8), 60, 8, 6, 1)
