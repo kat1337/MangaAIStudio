@@ -1162,3 +1162,118 @@ def test_sharpen_never_mutates_input_and_rejects_bad_shape() -> None:
 
     with pytest.raises(ValueError):
         image_ops.sharpen_page(np.zeros((10, 10), dtype=np.uint8), 60, 8, 6, 1)
+
+
+# ===========================================================================
+# quick-260929-ur9 Task 1 — sharpen_page core-optional stage_cache:
+# byte-identity is STRUCTURAL (the same code computes every stage whether
+# cached or not; the cache only skips recomputing deterministic results).
+# ===========================================================================
+
+
+def _grain_color_fixture(h: int, w: int, seed: int) -> np.ndarray:
+    """A seeded COLOR grain page (independent channels — the luma path)."""
+    rng = np.random.default_rng(seed)
+    return rng.integers(60, 220, (h, w, 3)).astype(np.uint8)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "page_builder",
+    [
+        lambda: np.stack(
+            [np.random.default_rng(11).integers(60, 220, (96, 128)).astype(np.uint8)]
+            * 3,
+            axis=-1,
+        ),
+        lambda: np.random.default_rng(12).integers(60, 220, (96, 128, 3)).astype(
+            np.uint8
+        ),
+    ],
+    ids=["grayscale", "colored"],
+)
+def test_sharpen_page_stage_cache_output_is_byte_identical_cold_and_warm(
+    page_builder,
+) -> None:
+    """Cached vs uncached ``sharpen_page`` outputs are BYTE-IDENTICAL with no
+    cache, a cold ``stage_cache``, and a warm ``stage_cache`` (grayscale and
+    color pages): ``np.array_equal`` + same dtype. Then a warm cache with
+    CHANGED amount/threshold equals the uncached call with those — the
+    gate+compose are LIVE (never memoized). Input byte-equal after every
+    call (the never-mutate contract)."""
+    page = page_builder()
+    snapshot = page.copy()
+    amount, radius_x10, threshold, edge = 60, 8, 6, 1
+
+    plain = image_ops.sharpen_page(page, amount, radius_x10, threshold, edge)
+
+    # Cold cache: first cached call == the uncached result, byte for byte.
+    cold: dict = {}
+    cold_out = image_ops.sharpen_page(
+        page, amount, radius_x10, threshold, edge, stage_cache=cold
+    )
+    assert cold_out.shape == plain.shape and cold_out.dtype == plain.dtype
+    assert np.array_equal(cold_out, plain), "cold-cache output must be byte-identical"
+
+    # Warm cache: SAME radius/edge key, the stages are reused verbatim.
+    warm_out = image_ops.sharpen_page(
+        page, amount, radius_x10, threshold, edge, stage_cache=cold
+    )
+    assert np.array_equal(warm_out, plain), "warm-cache output must be byte-identical"
+
+    # Gate+compose LIVENESS: a warm cache with changed amount/threshold must
+    # equal the uncached call with those values (d/gate/compose recompute).
+    changed = (120, 14)
+    warm_changed = image_ops.sharpen_page(
+        page, changed[0], radius_x10, changed[1], edge, stage_cache=cold
+    )
+    ref_changed = image_ops.sharpen_page(
+        page, changed[0], radius_x10, changed[1], edge
+    )
+    assert np.array_equal(warm_changed, ref_changed), (
+        "warm cache with changed amount/threshold must match the uncached call"
+    )
+    assert not np.array_equal(warm_changed, plain), (
+        "the changed-parameter call should differ (liveness probe must bite)"
+    )
+
+    assert np.array_equal(page, snapshot), "input must be untouched by every call"
+
+
+@pytest.mark.unit
+def test_sharpen_page_stage_cache_reuses_stages_rebuilds_on_key_change_and_skips_identity() -> None:
+    """The cache holds the SAME (g, m) objects across warm calls (``is``-
+    checked — proving no recompute); a radius change and an edge_choice change
+    each add a NEW key; ``amount_pct=0`` returns identity WITHOUT creating any
+    key (the short-circuit stays ahead of all cache logic)."""
+    page = _grain_color_fixture(64, 96, seed=21)
+
+    cache: dict = {}
+    image_ops.sharpen_page(page, 60, 8, 6, 1, stage_cache=cache)
+    assert len(cache) == 1, "one plane, one key after the first render"
+    key = next(iter(cache))
+    assert key[:2] == (8, 1), f"key must be (radius_x10, edge_choice, shape), got {key}"
+    g0, m0 = cache[key]
+    assert g0.shape == (64, 96) and m0.shape == (64, 96)
+
+    # Warm call: the stored stage arrays are reused VERBATIM (same objects).
+    image_ops.sharpen_page(page, 60, 8, 6, 1, stage_cache=cache)
+    g1, m1 = cache[key]
+    assert g1 is g0 and m1 is m0, "warm call must reuse the cached stage objects"
+
+    # Radius change -> a NEW key is built (the old one is untouched).
+    image_ops.sharpen_page(page, 60, 12, 6, 1, stage_cache=cache)
+    assert len(cache) == 2
+    new_key = next(k for k in cache if k is not key and k != key)
+    assert new_key[0] == 12
+    assert cache[key][0] is g0, "the old key's stages must survive a key change"
+
+    # Edge-preset change -> another NEW key.
+    image_ops.sharpen_page(page, 60, 8, 6, 0, stage_cache=cache)
+    assert len(cache) == 3
+
+    # Identity short-circuit: amount 0 never touches or grows the cache.
+    before = len(cache)
+    out0 = image_ops.sharpen_page(page, 0, 8, 6, 1, stage_cache=cache)
+    assert np.array_equal(out0, page)
+    assert len(cache) == before, "identity short-circuit must not create keys"

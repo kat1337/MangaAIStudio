@@ -7,9 +7,11 @@ Mirrors the Denoise-dialog battery's shape
   method calls ONLY — the no-native-modal-loop house law): the ratified
   4-knob surface at its defaults (60 / 8 / 6 / Balanced), the pure-int
   ``result_values`` carrier (the load-bearing name, STATE.md:265), the
-  ~300 ms debounced downscaled preview (two rapid changes -> exactly one
-  render, long edge <= 800 px), and the pure-collector contract (the
-  caller's page image held unmutated, no canvas reference).
+  100 ms-debounced FULL-PAGE full-resolution live preview (quick-260929-ur9
+  D-1: two rapid changes -> exactly one render, frame.shape == page.shape,
+  the dialog's blur+mask stage cache reused across Amount/Threshold-only
+  renders), and the pure-collector contract (the caller's page image held
+  unmutated, no canvas reference).
 - The Edit-section button contract (8th button, default-action identity,
   trigger parity) lives in ``test_gui_edit_section.py``.
 - The ``MainWindow._on_sharpen`` handler tests live in
@@ -23,6 +25,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
+from manga_ai_studio.core import image_ops  # noqa: E402
 from manga_ai_studio.gui.sharpen_dialog import SharpenDialog  # noqa: E402
 
 
@@ -113,16 +116,125 @@ def test_sharpen_dialog_apply_stores_result_values(qtbot) -> None:
 
 
 @pytest.mark.gui
-def test_sharpen_dialog_preview_is_debounced_and_downscaled(qtbot) -> None:
-    """Two rapid value changes render exactly ONE preview after the ~300 ms
-    debounce window (single-shot QTimer restart semantics), and the frame's
-    long edge is <= 800 px on a large page (the downscale contract)."""
+def test_sharpen_dialog_preview_frame_is_full_resolution_and_byte_identical_to_core(
+    qtbot,
+) -> None:
+    """The preview frame is the WHOLE page at native resolution and is
+    BYTE-IDENTICAL to a direct ``image_ops.sharpen_page`` call with the
+    current parameters — including after an amount change, where the warm
+    stage cache must still produce the identical frame (structural
+    byte-identity: same code, deterministic cv2 stages)."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = SharpenDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._render_preview_now()  # direct render — no modal loop
+
+    frame = frames[-1]
+    assert frame.shape == page.shape, (
+        f"preview must be full resolution, got {frame.shape} vs {page.shape}"
+    )
+    params = (
+        dlg.amount_spin.value(),
+        dlg.radius_spin.value(),
+        dlg.threshold_spin.value(),
+        dlg.edge_combo.currentIndex(),
+    )
+    assert np.array_equal(frame, image_ops.sharpen_page(page, *params)), (
+        "preview frame must be byte-identical to a direct core call"
+    )
+
+    # Amount-only change: the warm stage cache recomposes and STILL matches
+    # the uncached reference byte for byte.
+    dlg.amount_spin.setValue(120)
+    dlg._render_preview_now()
+    frame2 = frames[-1]
+    assert frame2.shape == page.shape
+    params2 = (
+        dlg.amount_spin.value(),
+        dlg.radius_spin.value(),
+        dlg.threshold_spin.value(),
+        dlg.edge_combo.currentIndex(),
+    )
+    assert np.array_equal(frame2, image_ops.sharpen_page(page, *params2))
+    assert dlg._stage_cache, "the dialog must own a warm stage cache after a render"
+
+
+@pytest.mark.gui
+def test_sharpen_dialog_stage_cache_reuses_blur_mask_on_amount_threshold_and_rebuilds_on_radius_edge(
+    qtbot,
+) -> None:
+    """The dialog-side cache REUSES the cached blur+mask stage objects
+    (``is``-identical) across Amount/Threshold-only renders and REBUILDS them
+    (a NEW key) when Radius or the Edge preset changes — key =
+    (radius_x10, edge_choice, plane shape)."""
+    page = _big_grain_page(240, 320, seed=13)
+    frames: list[np.ndarray] = []
+    dlg = SharpenDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._render_preview_now()
+
+    cache = dlg._stage_cache
+    assert len(cache) == 1, "one key after the first render"
+    key = next(iter(cache))
+    g0, m0 = cache[key]
+
+    # Amount-only render: same key, SAME stage objects (no recompute).
+    dlg.amount_spin.setValue(140)
+    dlg._render_preview_now()
+    assert len(cache) == 1 and cache[key][0] is g0 and cache[key][1] is m0
+
+    # Threshold-only render: gate/compose are LIVE (recompute), stages stay.
+    dlg.threshold_spin.setValue(2)
+    dlg._render_preview_now()
+    assert len(cache) == 1 and cache[key][0] is g0 and cache[key][1] is m0
+
+    # Radius change: a NEW key is built.
+    dlg.radius_spin.setValue(20)
+    dlg._render_preview_now()
+    assert len(cache) == 2, "radius change must add a new stage key"
+
+    # Edge preset change: another NEW key.
+    dlg.edge_combo.setCurrentIndex(2)
+    dlg._render_preview_now()
+    assert len(cache) == 3, "edge-preset change must add a new stage key"
+    assert frames, "every render fired a frame"
+
+
+@pytest.mark.gui
+def test_sharpen_dialog_reduced_resolution_note_is_removed(qtbot) -> None:
+    """The 'reduced resolution' preview note is GONE (D-1 — the preview is
+    the real thing now); the helper geometry label stays with its copy."""
+    dlg = SharpenDialog(page_image=_big_grain_page(240, 320, seed=15))
+    qtbot.addWidget(dlg)
+
+    assert not hasattr(dlg, "preview_note"), (
+        "the reduced-resolution note must be removed"
+    )
+    assert hasattr(dlg, "helper_label")
+    assert "geometry" in dlg.helper_label.text().lower()
+
+
+@pytest.mark.gui
+def test_sharpen_dialog_debounce_tightened_to_100ms(qtbot) -> None:
+    """The debounce interval tightened 300 -> 100 ms (D-1)."""
+    dlg = SharpenDialog()
+    qtbot.addWidget(dlg)
+    assert dlg._preview_timer.interval() == 100
+
+
+@pytest.mark.gui
+def test_sharpen_dialog_preview_is_debounced_full_page(qtbot) -> None:
+    """Two rapid value changes render exactly ONE preview after the 100 ms
+    debounce window (single-shot QTimer restart semantics), and the frame IS
+    the full page — frame.shape == page.shape (the reduced-resolution
+    downscale path is gone, D-1)."""
     page = _big_grain_page()
     frames: list[np.ndarray] = []
     dlg = SharpenDialog(page_image=page, preview_callback=frames.append)
     qtbot.addWidget(dlg)
     dlg.show()
-    qtbot.wait(450)  # the construction-time render lands after its debounce
+    qtbot.wait(400)  # the construction-time render lands after its debounce
     initial_count = len(frames)
     assert initial_count == 1, f"exactly one initial render, got {initial_count}"
 
@@ -131,7 +243,7 @@ def test_sharpen_dialog_preview_is_debounced_and_downscaled(qtbot) -> None:
     dlg.amount_spin.setValue(90)
     dlg.amount_spin.setValue(120)
     assert dlg._preview_timer.isActive()
-    qtbot.wait(120)  # well inside the 300 ms window since the last change
+    qtbot.wait(40)  # inside the 100 ms window since the last change
     assert len(frames) == initial_count, "no render may fire inside the window"
     qtbot.wait(400)  # past the debounce now
 
@@ -140,15 +252,19 @@ def test_sharpen_dialog_preview_is_debounced_and_downscaled(qtbot) -> None:
         f"(got {len(frames) - initial_count})"
     )
     frame = frames[-1]
-    long_edge = max(frame.shape[0], frame.shape[1])
-    assert long_edge <= 800, f"preview must be downscaled (~800 px long edge), got {long_edge}"
+    assert frame.shape == page.shape, (
+        f"preview must render the FULL page live, got {frame.shape} vs {page.shape}"
+    )
 
 
 @pytest.mark.gui
 def test_sharpen_dialog_is_pure_collector(qtbot) -> None:
     """The dialog holds the caller's page image UNMUTATED and mutates no
     external state across a preview + reject cycle — it collects, it never
-    commits (the CurvesDialog collector discipline)."""
+    commits (the CurvesDialog collector discipline). The render stays
+    SYNCHRONOUS on the GUI thread (the stage cache makes full-res live
+    viable), so the frame has landed by the time _render_preview_now()
+    returns."""
     page = _big_grain_page(240, 320, seed=9)
     snapshot = page.copy()
     frames: list[np.ndarray] = []
@@ -170,10 +286,12 @@ def test_sharpen_dialog_is_pure_collector(qtbot) -> None:
 def test_sharpen_dialog_finished_stops_debounce_timer(qtbot) -> None:
     """Finishing the dialog STOPS the debounce timer (the M-1 pin): the
     wrapper outlives exec() (parented to MainWindow), so an orphan preview
-    render firing after accept()/reject() would paint a stale downscaled
-    frame over the just-applied full-res result (or the restored base on
-    Cancel). Armed timer + close -> timer inactive and the
-    preview_callback receives NO further calls."""
+    render firing after accept()/reject() would paint a stale FULL-RES frame
+    over the just-applied full-res result (or the restored base on Cancel).
+    Sharpen renders stay synchronous (no async workers to invalidate), so the
+    discipline is exactly the timer stop + post-finish silence — armed timer
+    + close -> timer inactive and the preview_callback receives NO further
+    calls."""
     page = _big_grain_page(240, 320, seed=11)
     frames: list[np.ndarray] = []
     dlg = SharpenDialog(page_image=page, preview_callback=frames.append)

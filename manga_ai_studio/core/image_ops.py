@@ -833,6 +833,8 @@ def sharpen_page(
     radius_x10: int,
     threshold: int,
     edge_choice: int,
+    *,
+    stage_cache: dict | None = None,
 ) -> np.ndarray:
     """Whole-image sharpen — the global Sharpen tool's math (quick-260927-wl2
     D-1, RESEARCH §1.1): edge-masked, thresholded unsharp masking composed
@@ -843,6 +845,21 @@ def sharpen_page(
     ``(image_rgb, amount_pct, radius_x10, threshold, edge_choice)`` — the GUI
     splats ``sharpen_page(base, *dialog.result_values)`` where
     ``result_values = (amount_pct, radius_x10, threshold, edge_choice)``.
+
+    ``stage_cache`` (KEYWORD-ONLY, default None; quick-260929-ur9): when a
+    dict is provided, the radius/edge-dependent stages — the Gaussian blur
+    ``g`` and the Scharr edge mask ``m`` — are memoized under the key
+    ``(radius_x10, edge_choice, plane shape)`` and reused VERBATIM on hit;
+    the difference ``d``, the threshold gate, and the compose ALWAYS
+    recompute (the gate depends on threshold, the compose on amount). One
+    cache dict per base image, owned by the caller for that image's
+    lifetime. Cached and uncached outputs are byte-identical STRUCTURALLY:
+    the identical expressions compute every stage whether cached or not —
+    the cache only skips recomputing deterministic results (same cv2 calls,
+    same inputs, same order). The identity short-circuit below stays AHEAD
+    of all cache logic: amount 0 / radius 0 never touch or grow the cache.
+    Cache use is GUI-thread-only (sharpen preview renders stay synchronous —
+    no locks needed).
 
     Pipeline (float32 intermediates throughout — numpy uint8 arithmetic
     WRAPS, so every compose happens in float and the result is clipped to
@@ -877,20 +894,34 @@ def sharpen_page(
     sigma = int(radius_x10) / 10.0
 
     def _sharpen_plane(plane_f32: np.ndarray) -> np.ndarray:
-        """The locked USM compose on one float32 plane (RESEARCH §1.1)."""
-        g = cv2.GaussianBlur(plane_f32, (0, 0), sigmaX=sigma)
+        """The locked USM compose on one float32 plane (RESEARCH §1.1).
+
+        quick-260929-ur9: when ``stage_cache`` is provided, the
+        radius/edge-dependent stages (g, m) are memoized under
+        ``(radius_x10, edge_choice, plane shape)`` and reused verbatim on
+        hit; d / gate / compose always recompute — byte-identity is
+        structural (the same expressions run whether cached or not).
+        """
+        key = (int(radius_x10), int(edge_choice), plane_f32.shape)
+        cached = stage_cache.get(key) if stage_cache is not None else None
+        if cached is not None:
+            g, m = cached
+        else:
+            g = cv2.GaussianBlur(plane_f32, (0, 0), sigmaX=sigma)
+            # Edge mask of the BLURRED image: Scharr gradient magnitude
+            # (ksize=-1 == the 3x3 Scharr kernel), floored, normalized,
+            # softened — grain stays near zero while real edges reach 1.0.
+            sx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=-1)
+            sy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=-1)
+            mag = cv2.magnitude(sx, sy)
+            m = np.clip((mag - floor) / _SHARPEN_MASK_SCALE, 0.0, 1.0)
+            m = cv2.GaussianBlur(
+                m, (0, 0), sigmaX=_SHARPEN_MASK_SOFTEN_SIGMA
+            )
+            if stage_cache is not None:
+                stage_cache[key] = (g, m)
         d = plane_f32 - g
         gate = np.abs(d) >= float(threshold)
-        # Edge mask of the BLURRED image: Scharr gradient magnitude
-        # (ksize=-1 == the 3x3 Scharr kernel), floored, normalized,
-        # softened — grain stays near zero while real edges reach 1.0.
-        sx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=-1)
-        sy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=-1)
-        mag = cv2.magnitude(sx, sy)
-        m = np.clip((mag - floor) / _SHARPEN_MASK_SCALE, 0.0, 1.0)
-        m = cv2.GaussianBlur(
-            m, (0, 0), sigmaX=_SHARPEN_MASK_SOFTEN_SIGMA
-        )
         return amount * m * np.where(gate, d, 0.0)
 
     if _page_is_grayscale(arr):

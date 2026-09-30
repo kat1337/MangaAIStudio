@@ -6,15 +6,19 @@ mutates models, pushes no undo, and holds the caller's detached pre-dialog
 image as the preview base. The full-res compute happens ONLY in the
 caller's ``transform_fn`` on Apply.
 
-Divergence from Curves by the same necessity as Denoise (RESEARCH §3): the
-edge-masked USM is a full-page blur+gradient stack, not LUT-fast, so live
-preview is DEBOUNCED — a single-shot ``QTimer`` (~300 ms, restarted on any
-knob change) renders a DOWNSCALED copy (long edge ~= 800 px) through
-``image_ops.sharpen_page`` and fires the ``preview_callback`` with the
-composed frame. No preview work exists in any knob's immediate slot; the
-slots only (re)start the timer. Deliberate divergence from the Denoise
-dialog: NO cost warning — sharpen is ~11x cheaper than fastNlMeans on the
-identical page (RESEARCH §2), so a warning would just scare the user.
+Divergence from Curves (quick-260929-ur9 D-1): the preview renders the
+WHOLE page at NATIVE resolution, live — the edge-masked USM stays cheap
+enough because a dialog-side memo (``sharpen_page``'s opt-in
+``stage_cache``) caches the radius/edge-dependent Gaussian-blur + Scharr-
+mask stages, so Amount/Threshold drags recompose only and Radius/preset
+changes rebuild. The preview render is SYNCHRONOUS on the GUI thread: a
+single-shot ``QTimer`` (100 ms, restarted on any knob change) fires one
+full-res render through ``image_ops.sharpen_page`` and fires the
+``preview_callback`` with the composed frame. No preview work exists in
+any knob's immediate slot; the slots only (re)start the timer. Deliberate
+divergence from the Denoise dialog: NO cost warning — sharpen is ~11x
+cheaper than fastNlMeans on the identical page (RESEARCH §2), so a warning
+would just scare the user.
 
 The result carrier is ``result_values`` (the load-bearing name — ``result``
 shadows ``QDialog.result()``, STATE.md:265) as the pure-int 4-tuple
@@ -64,10 +68,11 @@ QPushButton:hover { background: #34343c; }
 QPushButton:default { border: 1px solid #00d4ff; }
 """
 
-# The live preview renders a DOWNSCALED copy with this long edge (RESEARCH
-# §3: seconds-scale math on full-res pages must never run per-spintick).
-_PREVIEW_LONG_EDGE = 800
-_PREVIEW_DEBOUNCE_MS = 300
+# The live preview renders the WHOLE page at native resolution (D-1,
+# quick-260929-ur9): the dialog-side stage cache (sharpen_page's opt-in
+# memo of the blur+mask stages) keeps the full-res compose cheap enough to
+# run synchronously on the GUI thread.
+_PREVIEW_DEBOUNCE_MS = 100
 
 
 class SharpenDialog(QDialog):
@@ -88,13 +93,16 @@ class SharpenDialog(QDialog):
         self.setModal(True)
 
         # The caller's detached pre-dialog image (the preview base — never
-        # mutated; Pitfall 2/9). CurvesDialog verbatim.
+        # mutated; Pitfall 2/9). quick-260929-ur9: held at FULL resolution —
+        # the preview is the real page, no downscale. The stage cache is
+        # THIS base image's memo (one cache per base, the documented
+        # sharpen_page contract); the base is fixed at construction.
         self._page_image = page_image
         self.preview_callback = preview_callback
-        # A downscaled cache of the page for the debounced preview render.
         self._preview_base: np.ndarray | None = None
+        self._stage_cache: dict = {}
         if page_image is not None:
-            self._preview_base = self._downscale(page_image)
+            self._preview_base = page_image
         # Single-shot debounce timer: restarted by every knob change, fires
         # ONE preview render when the user pauses (RESEARCH §3).
         self._preview_timer = QTimer(self)
@@ -170,12 +178,6 @@ class SharpenDialog(QDialog):
         self.helper_label.setWordWrap(True)
         root.addWidget(self.helper_label)
 
-        self.preview_note = QLabel(
-            "Preview shown at reduced resolution", self
-        )
-        self.preview_note.setObjectName("helper_label")
-        root.addWidget(self.preview_note)
-
         # [Cancel] [Apply] (Apply default, accent border per the QSS).
         buttons = QHBoxLayout()
         self.cancel_btn = QPushButton("Cancel", self)
@@ -219,25 +221,12 @@ class SharpenDialog(QDialog):
         render happens only when the user pauses (RESEARCH §3)."""
         self._preview_timer.start()
 
-    @staticmethod
-    def _downscale(page: np.ndarray) -> np.ndarray:
-        """Long-edge ~= 800 px downscale of the preview base (PIL LANCZOS,
-        uint8-safe — the same entry normalization core sharpen_page uses)."""
-        h, w = page.shape[:2]
-        long_edge = max(h, w)
-        if long_edge <= _PREVIEW_LONG_EDGE:
-            return np.ascontiguousarray(page, dtype=np.uint8)
-        scale = _PREVIEW_LONG_EDGE / float(long_edge)
-        new_w = max(1, int(round(w * scale)))
-        new_h = max(1, int(round(h * scale)))
-        from PIL import Image
-
-        pil = Image.fromarray(np.ascontiguousarray(page, dtype=np.uint8), "RGB")
-        return np.asarray(pil.resize((new_w, new_h), Image.Resampling.LANCZOS))
-
     def _render_preview_now(self) -> None:
-        """The single preview driver: sharpen the DOWNSCALED base with the
-        current parameters and fire the callback with the composed frame.
+        """The single preview driver: sharpen the FULL-RESOLUTION base with
+        the current parameters and fire the callback with the composed frame
+        (quick-260929-ur9 D-1). The render is synchronous on the GUI thread;
+        the dialog-side ``_stage_cache`` memoizes the blur+mask stages so
+        Amount/Threshold-only renders recompose instead of rebuilding.
 
         Only call site of ``preview_callback`` in this file. No image, no
         callback -> no-op (CurvesDialog._preview verbatim discipline).
@@ -250,6 +239,7 @@ class SharpenDialog(QDialog):
             self.radius_spin.value(),
             self.threshold_spin.value(),
             self.edge_combo.currentIndex(),
+            stage_cache=self._stage_cache,
         )
         self.preview_callback(composed)
 
