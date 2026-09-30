@@ -5,12 +5,23 @@ modal, pure collector — it NEVER mutates models, pushes no undo, and holds
 the caller's detached pre-dialog image as the preview base. The full-res
 compute happens ONLY in the caller's ``transform_fn`` on Apply.
 
-Divergence from Curves by necessity (RESEARCH §3): fastNlMeans is
-seconds-scale, not LUT-fast, so live preview is DEBOUNCED — a single-shot
-``QTimer`` (~300 ms, restarted on any spin change) renders a DOWNSCALED
-copy (long edge ≈ 800 px) through ``image_ops.denoise_page`` and fires the
-``preview_callback`` with the composed frame. No preview work exists in any
-spin's immediate slot; the slots only (re)start the timer.
+Divergence from Curves (quick-260929-ur9 D-2): fastNlMeans is seconds-scale
+at full page size, so the preview is a **1:1 loupe** — a fixed 480x360 pane
+showing a NATIVE-resolution crop (crop = pane size in page pixels,
+letterboxed when the pane exceeds the page), initialized to the page
+center. The user drags the image to pan: origin moves opposite the drag
+delta, clamped to the page bounds, and every settled position restarts the
+SAME single-shot ~300 ms debounce ``QTimer`` (renders happen only on
+settle — never mid-drag). Each render runs ASYNC on the pooled
+``gui/worker_thread.Worker`` (module-level ``_denoise_crop`` — numpy/PIL
+only, the worker-body law) with latest-wins coalescing: a generation
+counter is bumped per kick on the GUI thread and only the newest
+generation's result is delivered; finishing the dialog bumps the
+generation too (the M-1 orphan-render pin extended to async), so nothing
+stale ever lands after close. ``_deliver_loupe_frame`` letterboxes the
+denoised crop into a (360, 480, 3) uint8 canvas padded (35, 35, 40) — the
+dialog chrome — and hands ONE frame to both consumers: the pane pixmap and
+the ``preview_callback`` (GUI thread only).
 
 The result carrier is ``result_values`` (the load-bearing name — ``result``
 shadows ``QDialog.result()``, STATE.md:265) as
@@ -21,8 +32,8 @@ positional contract the caller splats into ``denoise_page``.
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QPoint, Qt, QThreadPool, QTimer
+from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
@@ -34,6 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from manga_ai_studio.core import image_ops
+from manga_ai_studio.gui.worker_thread import Worker
 
 # D-12: the 14px Body typography QSS (CurvesDialog verbatim discipline).
 _DIALOG_QSS = """
@@ -58,10 +70,79 @@ QPushButton:hover { background: #34343c; }
 QPushButton:default { border: 1px solid #00d4ff; }
 """
 
-# The live preview renders a DOWNSCALED copy with this long edge (RESEARCH
-# §3: seconds-scale math on full-res pages must never run per-spintick).
-_PREVIEW_LONG_EDGE = 800
+# The 1:1 loupe pane (quick-260929-ur9 D-2): fixed size, deterministic in
+# headless tests — no layout dependence.
+_LOUPE_PANE_W = 480
+_LOUPE_PANE_H = 360
 _PREVIEW_DEBOUNCE_MS = 300
+
+# The letterbox pad — the dialog chrome color (#232328).
+_PAD_RGB = (35, 35, 40)
+
+
+class _LoupePane(QLabel):
+    """The fixed-size 1:1 preview pane — mouse DRAG only, no render logic.
+
+    The pane never starts renders and never touches the debounce timer: it
+    reports cumulative drag deltas to the dialog's ``on_pan`` callback,
+    which owns the origin state and the debounce. ``set_frame`` converts
+    the (H, W, 3) uint8 frame via ``QImage(...).copy()`` — the ``.copy()``
+    DETACHES the pixels from the numpy buffer so the pixmap owns its memory
+    past the ndarray's lifetime (the Qt-boundary law).
+    """
+
+    def __init__(self, on_pan, parent=None) -> None:
+        super().__init__(parent)
+        self._on_pan = on_pan
+        self.setFixedSize(_LOUPE_PANE_W, _LOUPE_PANE_H)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._press_pos: QPoint | None = None
+        self._drag_origin: tuple[int, int] | None = None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._press_pos = event.position().toPoint()
+        self._drag_origin = self._on_pan("origin")
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._press_pos is None:
+            return
+        delta = event.position().toPoint() - self._press_pos
+        self._on_pan(int(delta.x()), int(delta.y()))
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._press_pos = None
+        self._drag_origin = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def set_frame(self, frame: np.ndarray) -> None:
+        """Paint a (H, W, 3) uint8 frame — the QImage .copy() is the
+        Qt-boundary detach."""
+        h, w = frame.shape[:2]
+        img = QImage(frame.data, w, h, w * 3, QImage.Format.Format_RGB888)
+        self.setPixmap(QPixmap.fromImage(img.copy()))
+
+
+def _denoise_crop(
+    crop: np.ndarray,
+    strength: int,
+    color_strength: int,
+    template_window: int,
+    search_window: int,
+) -> np.ndarray:
+    """The worker task fn (module-level — runs on a QThreadPool thread).
+
+    numpy/PIL only — no Qt objects in a worker body (the T-01-07 law).
+    ``denoise_page`` returns a NEW array and never mutates its input.
+    """
+    return image_ops.denoise_page(
+        crop, strength, color_strength, template_window, search_window
+    )
 
 
 class DenoiseDialog(QDialog):
@@ -69,7 +150,8 @@ class DenoiseDialog(QDialog):
 
     Strength (h) and Color strength (h_color) span 0..30 default 10; the
     Template window spans 3..15 odd default 7; the Search window spans
-    5..35 odd default 21 — the cost axis, its tooltip says so. Apply stores
+    5..35 odd default 21 — the cost axis, its tooltip says so. The preview
+    is the 1:1 drag-pan loupe (class docstring). Apply stores
     ``result_values`` and accepts; the caller owns ALL image work.
     """
 
@@ -80,26 +162,45 @@ class DenoiseDialog(QDialog):
         self.setModal(True)
 
         # The caller's detached pre-dialog image (the preview base — never
-        # mutated; Pitfall 2/9). CurvesDialog verbatim.
+        # mutated; Pitfall 2/9). CurvesDialog verbatim. quick-260929-ur9:
+        # held at FULL resolution — the loupe crops it per render.
         self._page_image = page_image
         self.preview_callback = preview_callback
-        # A downscaled cache of the page for the debounced preview render.
+        # FULL resolution, held unmutated — the loupe crops it per render.
         self._preview_base: np.ndarray | None = None
         if page_image is not None:
-            self._preview_base = self._downscale(page_image)
-        # Single-shot debounce timer: restarted by every spin change, fires
-        # ONE preview render when the user pauses (RESEARCH §3).
+            self._preview_base = page_image
+        # Latest-wins state: bumped per kick (and on finish — M-1 async);
+        # only the newest generation's result is ever delivered.
+        self._preview_gen = 0
+        self._live_workers: set = set()
+        # The loupe origin (top-left of the visible crop, page pixels).
+        # _pan_by clamps it; starts centered (or (0, 0) without a page).
+        if page_image is not None:
+            ph, pw = page_image.shape[:2]
+            cw, ch = _LOUPE_PANE_W, _LOUPE_PANE_H
+            ox = max(0, (pw - cw) // 2) if pw > cw else 0
+            oy = max(0, (ph - ch) // 2) if ph > ch else 0
+            self._loupe_origin = (ox, oy)
+        else:
+            self._loupe_origin = (0, 0)
+        # Single-shot debounce timer: restarted by every spin change AND by
+        # every pan drag; fires ONE preview render when the user pauses
+        # (RESEARCH §3 — settled position ⇒ one render, never mid-drag).
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(_PREVIEW_DEBOUNCE_MS)
         self._preview_timer.timeout.connect(self._render_preview_now)
-        # M-1 (260927-gde review): this wrapper OUTLIVES exec() (parented to
-        # MainWindow), so a timer armed inside the debounce window when the
-        # dialog is accepted/rejected would fire an orphan preview render —
-        # painting a stale downscaled frame over the just-applied full-res
-        # result (or the restored base on Cancel). finished covers BOTH
-        # closing paths (accept() and reject()/close()).
+        # M-1 (260927-gde review), extended to async (quick-260929-ur9):
+        # this wrapper OUTLIVES exec() (parented to MainWindow), so an armed
+        # debounce timer OR an in-flight worker at accept/reject time would
+        # deliver an orphan loupe frame after close — painting a stale frame
+        # over the just-applied full-res result (or the restored base on
+        # Cancel). finished covers BOTH closing paths (accept() and
+        # reject()/close()). Keep the verbatim timer stop AND bump the
+        # generation so any in-flight worker's result is dropped on arrival.
         self.finished.connect(self._preview_timer.stop)
+        self.finished.connect(self._invalidate_pending_renders)
 
         # D-12: 14px Body base font from birth (A4 — assert pixelSize).
         base_font = QFont(self.font())
@@ -108,6 +209,10 @@ class DenoiseDialog(QDialog):
 
         root = QVBoxLayout(self)
         root.setSpacing(8)
+
+        # ---- the 1:1 loupe pane (D-2) -------------------------------------
+        self.loupe_pane = _LoupePane(self._on_pan_message, self)
+        root.addWidget(self.loupe_pane, 0, Qt.AlignmentFlag.AlignHCenter)
 
         # ---- the four fastNlMeans rows (D-4) -----------------------------
         form = QFormLayout()
@@ -151,9 +256,7 @@ class DenoiseDialog(QDialog):
         form.addRow("Search window:", self.search_window_spin)
         root.addLayout(form)
 
-        self.preview_note = QLabel(
-            "Preview shown at reduced resolution", self
-        )
+        self.preview_note = QLabel("Preview 1:1 — drag to pan", self)
         self.preview_note.setObjectName("helper_label")
         root.addWidget(self.preview_note)
 
@@ -194,45 +297,122 @@ class DenoiseDialog(QDialog):
         # The initial preview frame (debounced like every other render).
         self._on_parameter_changed()
 
-    # ------------------------------------------------------------------ ui
+    # ------------------------------------------------------------- loupe ui
+    def _on_pan_message(self, *msg) -> tuple[int, int] | None:
+        """The pane's single pan channel: ``("origin",)`` queries the drag
+        anchor origin; ``(dx, dy)`` applies a cumulative drag delta."""
+        if len(msg) == 1 and msg[0] == "origin":
+            return self._loupe_origin
+        assert len(msg) == 2, "pan messages are ('origin',) or (dx, dy)"
+        self._pan_by(int(msg[0]), int(msg[1]))
+        return None
+
+    def _crop_region(self) -> tuple[int, int, int, int]:
+        """The visible crop window (x, y, cw, ch) in page pixels: the crop
+        is min(pane, page) per axis (1:1 — never scaled), and the origin is
+        clamped to [0, page − crop] (also degenerates to (0, 0) when the
+        pane fully covers the page)."""
+        if self._preview_base is None:
+            return (0, 0, 0, 0)
+        ph, pw = self._preview_base.shape[:2]
+        cw = min(_LOUPE_PANE_W, pw)
+        ch = min(_LOUPE_PANE_H, ph)
+        max_x = max(0, pw - cw)
+        max_y = max(0, ph - ch)
+        ox = min(max(0, self._loupe_origin[0]), max_x)
+        oy = min(max(0, self._loupe_origin[1]), max_y)
+        return (ox, oy, cw, ch)
+
+    def _pan_by(self, dx: int, dy: int) -> None:
+        """Pan the visible region OPPOSITE the drag delta, clamped to the
+        page bounds, then restart the SAME debounce timer — the settled
+        position fires one render; nothing renders mid-drag."""
+        if self._preview_base is None:
+            return
+        ph, pw = self._preview_base.shape[:2]
+        cw = min(_LOUPE_PANE_W, pw)
+        ch = min(_LOUPE_PANE_H, ph)
+        max_x = max(0, pw - cw)
+        max_y = max(0, ph - ch)
+        nx = min(max(self._loupe_origin[0] - dx, 0), max_x)
+        ny = min(max(self._loupe_origin[1] - dy, 0), max_y)
+        if (nx, ny) == self._loupe_origin:
+            return  # the pan hit an edge and did not move: no re-render
+        self._loupe_origin = (nx, ny)
+        self._on_parameter_changed()
+
+    # ------------------------------------------------------------- preview
     def _on_parameter_changed(self) -> None:
-        """Any spin changed: restart the debounce timer. NOTHING else — the
-        render happens only when the user pauses (RESEARCH §3)."""
+        """Any spin change or settled pan: restart the debounce timer.
+        NOTHING else — the render happens only when the user pauses
+        (RESEARCH §3)."""
         self._preview_timer.start()
 
-    @staticmethod
-    def _downscale(page: np.ndarray) -> np.ndarray:
-        """Long-edge ~= 800 px downscale of the preview base (PIL LANCZOS,
-        uint8-safe — the same entry normalization core denoise_page uses)."""
-        h, w = page.shape[:2]
-        long_edge = max(h, w)
-        if long_edge <= _PREVIEW_LONG_EDGE:
-            return np.ascontiguousarray(page, dtype=np.uint8)
-        scale = _PREVIEW_LONG_EDGE / float(long_edge)
-        new_w = max(1, int(round(w * scale)))
-        new_h = max(1, int(round(h * scale)))
-        from PIL import Image
-
-        pil = Image.fromarray(np.ascontiguousarray(page, dtype=np.uint8), "RGB")
-        return np.asarray(pil.resize((new_w, new_h), Image.Resampling.LANCZOS))
+    def _invalidate_pending_renders(self) -> None:
+        """M-1 async: finishing the dialog bumps the generation so any
+        in-flight worker's result is dropped on delivery (the dialog may
+        outlive exec(), parented to MainWindow)."""
+        self._preview_gen += 1
 
     def _render_preview_now(self) -> None:
-        """The single preview driver: denoise the DOWNSCALED base with the
-        current parameters and fire the callback with the composed frame.
+        """The single preview driver — now an ASYNC KICK (quick-260929-ur9
+        D-2): crop the visible window DETACHED, bump the generation, and
+        start a pooled ``Worker`` on the global QThreadPool. Delivery is
+        latest-wins via ``_deliver_loupe_frame``; a failed preview is
+        dropped silently (it must never crash the dialog).
 
-        Only call site of ``preview_callback`` in this file. No image, no
-        callback -> no-op (CurvesDialog._preview verbatim discipline).
+        No image, no callback -> no-op (CurvesDialog._preview verbatim
+        discipline). GUI thread only ever touches gen/origin/state — no
+        locks.
         """
         if self._preview_base is None or self.preview_callback is None:
             return
-        composed = image_ops.denoise_page(
-            self._preview_base,
+        self._preview_gen += 1
+        gen = self._preview_gen
+        x, y, cw, ch = self._crop_region()
+        # The crop crosses to the worker DETACHED — never a view into the
+        # held page (the .copy() thread-boundary law).
+        crop = self._preview_base[y : y + ch, x : x + cw].copy()
+        worker = Worker(
+            _denoise_crop,
+            crop,
             self.strength_spin.value(),
             self.color_strength_spin.value(),
             self.template_window_spin.value(),
             self.search_window_spin.value(),
+            no_progress_callback=True,
         )
-        self.preview_callback(composed)
+        worker.signals.result.connect(
+            lambda frame, gen=gen: self._deliver_loupe_frame(frame, gen)
+        )
+        # A failed preview must never crash the dialog: drop it silently.
+        worker.signals.error.connect(lambda _err: None)
+        worker.signals.finished.connect(
+            lambda *_: self._live_workers.discard(worker)
+        )
+        self._live_workers.add(worker)
+        QThreadPool.globalInstance().start(worker)
+
+    def _deliver_loupe_frame(self, frame: np.ndarray, gen: int) -> None:
+        """The ONE delivery site (GUI thread — WorkerSignals lives on the
+        main thread, so pool-thread emissions queue here): stale
+        generations are dropped (latest-wins), the denoised crop is
+        letterboxed into the pane-size canvas, and ONE frame goes to BOTH
+        consumers — the pane pixmap and the ``preview_callback``."""
+        if gen != self._preview_gen or self.preview_callback is None:
+            return
+        canvas = np.full(
+            (_LOUPE_PANE_H, _LOUPE_PANE_W, 3), _PAD_RGB, dtype=np.uint8
+        )
+        fh, fw = frame.shape[:2]
+        if fh < _LOUPE_PANE_H or fw < _LOUPE_PANE_W:
+            oy = (_LOUPE_PANE_H - fh) // 2
+            ox = (_LOUPE_PANE_W - fw) // 2
+            canvas[oy : oy + fh, ox : ox + fw] = frame
+        else:
+            canvas = np.ascontiguousarray(frame[:_LOUPE_PANE_H, :_LOUPE_PANE_W])
+        self.loupe_pane.set_frame(canvas)
+        self.preview_callback(canvas)
 
     def _on_apply(self) -> None:
         """Store the collected parameters and accept (no mutation here)."""

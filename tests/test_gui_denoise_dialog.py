@@ -6,9 +6,16 @@ Three layers, mirroring the Curves-dialog suite's shape:
   method calls ONLY — the no-native-modal-loop house law): the full
   fastNlMeans surface at its D-4 defaults (10/10/7/21), the
   ``result_values`` collector carrier (the load-bearing name, STATE.md:265),
-  the ~300 ms debounced downscaled preview (two rapid changes -> exactly one
-  render, long edge ~= 800 px), and the pure-collector contract (no external
-  state mutation, the caller's page image held unmutated).
+  and the pure-collector contract (no external state mutation, the caller's
+  page image held unmutated).
+- The 1:1 drag-pan loupe (quick-260929-ur9 D-2): a fixed 480x360 pane shows
+  a NATIVE-resolution crop (crop = pane size in page pixels, letterboxed
+  when the pane exceeds the page); the initial region is the page center;
+  dragging pans the region opposite the drag, clamped to the page bounds;
+  renders run ASYNC on the pooled ``Worker`` behind the same ~300 ms
+  debounce with latest-wins delivery (exactly ONE frame — the newest
+  generation's — ever arrives, including nothing after dialog close), and
+  the GUI thread never blocks (probe-timer pin).
 - The Edit-section button contract (7th button, default-action identity,
   trigger parity) lives in ``test_gui_edit_section.py``.
 - The ``MainWindow._on_denoise`` handler tests live in
@@ -17,14 +24,23 @@ Three layers, mirroring the Curves-dialog suite's shape:
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QTimer  # noqa: E402
+from PySide6.QtCore import QPoint, Qt, QTimer  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
-from manga_ai_studio.gui.denoise_dialog import DenoiseDialog  # noqa: E402
+from manga_ai_studio.core import image_ops  # noqa: E402
+from manga_ai_studio.gui import denoise_dialog  # noqa: E402
+from manga_ai_studio.gui.denoise_dialog import (  # noqa: E402
+    _LOUPE_PANE_H,
+    _LOUPE_PANE_W,
+    DenoiseDialog,
+)
 
 
 def _big_grain_page(h: int = 1200, w: int = 1600, seed: int = 5) -> np.ndarray:
@@ -34,6 +50,43 @@ def _big_grain_page(h: int = 1200, w: int = 1600, seed: int = 5) -> np.ndarray:
         200 + rng.normal(0.0, 12.0, (h, w)).astype(np.int16), 0, 255
     ).astype(np.uint8)
     return np.stack([plane, plane, plane], axis=-1)
+
+
+class _FakeDenoise:
+    """Deterministic ``denoise_page`` stand-in (math NOT under test).
+
+    Records every (crop, params) it is handed — the crop must already be a
+    detached copy the dialog prepared for the thread boundary — and returns
+    ``crop.copy()`` so frame-pixel pins compare against the exact 1:1 crop.
+    Optionally sleeps to model the seconds-scale fastNlMeans cost.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[np.ndarray, tuple[int, int, int, int]]] = []
+        self.sleep_s: float = 0.0
+
+    def __call__(
+        self,
+        crop: np.ndarray,
+        strength: int,
+        color_strength: int,
+        template_window: int,
+        search_window: int,
+    ) -> np.ndarray:
+        self.calls.append(
+            (crop, (strength, color_strength, template_window, search_window))
+        )
+        if self.sleep_s:
+            time.sleep(self.sleep_s)
+        return crop.copy()
+
+
+@pytest.fixture()
+def fake_denoise(monkeypatch) -> _FakeDenoise:
+    """Swap ``core.image_ops.denoise_page`` for the deterministic stub."""
+    fake = _FakeDenoise()
+    monkeypatch.setattr(image_ops, "denoise_page", fake)
+    return fake
 
 
 @pytest.mark.gui
@@ -99,19 +152,241 @@ def test_denoise_dialog_apply_stores_result_values(qtbot) -> None:
     assert dlg.result_values == (12, 8, 5, 15)
 
 
+# ===========================================================================
+# quick-260929-ur9 — the 1:1 drag-pan loupe (async latest-wins rendering)
+# ===========================================================================
+
+
 @pytest.mark.gui
-def test_denoise_dialog_preview_is_debounced_and_downscaled(qtbot) -> None:
+def test_denoise_loupe_initial_region_is_page_center(qtbot, fake_denoise) -> None:
+    """The loupe opens on the page CENTER: origin = (page − crop)//2 per
+    axis (1200x1600 page, 480x360 pane -> origin (560, 420)), and
+    ``_crop_region`` reports exactly that window at pane size."""
+    page = _big_grain_page()  # 1200 rows x 1600 cols
+    dlg = DenoiseDialog(page_image=page, preview_callback=lambda _f: None)
+    qtbot.addWidget(dlg)
+
+    assert dlg._loupe_origin == (560, 420), (
+        f"initial region must be the page center, got {dlg._loupe_origin}"
+    )
+    x, y, cw, ch = dlg._crop_region()
+    assert (x, y, cw, ch) == (560, 420, 480, 360)
+
+
+@pytest.mark.gui
+def test_denoise_loupe_frame_is_1to1_pane_sized_crop(qtbot, fake_denoise) -> None:
+    """The delivered frame is (360, 480, 3) and its pixels are the
+    native-resolution denoise of EXACTLY the visible crop region — the
+    identity stub returns its input, so frame == the crop the dialog handed
+    the worker == base[y:y+360, x:x+480]. The crop must be a detached copy
+    (the thread-boundary law), not a view into the held page."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()  # drive the render manually, no debounce wait
+
+    dlg._render_preview_now()  # the async kick
+    qtbot.waitUntil(lambda: bool(frames), timeout=5000)
+
+    frame = frames[-1]
+    assert frame.shape == (_LOUPE_PANE_H, _LOUPE_PANE_W, 3) == (360, 480, 3), (
+        f"loupe frame must be pane-sized 1:1, got {frame.shape}"
+    )
+
+    assert len(fake_denoise.calls) == 1, "exactly one worker render ran"
+    crop, params = fake_denoise.calls[-1]
+    assert params == (10, 10, 7, 21), "the four D-4 defaults must reach the math"
+    # The crop crossed to the worker DETACHED — never a view of the page.
+    assert crop.base is None, "the worker crop must be a .copy()-detached array"
+    x, y, cw, ch = dlg._crop_region()
+    assert (cw, ch) == (480, 360)
+    assert np.array_equal(crop, page[y : y + 360, x : x + 480]), (
+        "the worker must receive exactly the visible crop region"
+    )
+    # Identity stub: the delivered frame IS the denoised crop (full-bleed —
+    # no letterbox on a page larger than the pane).
+    assert np.array_equal(frame, crop)
+
+
+@pytest.mark.gui
+def test_denoise_loupe_drag_pans_region_and_clamps_to_bounds(qtbot, fake_denoise) -> None:
+    """Dragging the pane pans the region OPPOSITE the drag delta (+40 px
+    rightward drag -> origin_x 560 -> 520), over-drags clamp to [0,
+    page − crop] per axis, and a drag only restarts the debounce timer (no
+    render mid-motion)."""
+    page = _big_grain_page()
+    dlg = DenoiseDialog(page_image=page, preview_callback=lambda _f: None)
+    qtbot.addWidget(dlg)
+    dlg.show()
+    pane = dlg.loupe_pane
+
+    assert dlg._loupe_origin == (560, 420)
+
+    # A REAL +40 px rightward drag through Qt event delivery.
+    QTest.mousePress(pane, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(240, 180))
+    QTest.mouseMove(pane, QPoint(280, 180))
+    QTest.mouseRelease(pane, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(280, 180))
+
+    assert dlg._loupe_origin == (520, 420), (
+        f"the region must pan opposite the drag, got {dlg._loupe_origin}"
+    )
+    assert dlg._preview_timer.isActive(), "a drag must restart the debounce timer"
+    assert len(fake_denoise.calls) == 0, "dragging must NOT render mid-motion"
+
+    # Over-drags clamp to the page bounds (direct _pan_by assertions).
+    dlg._pan_by(10_000, 0)  # far left -> origin_x clamps to 0
+    assert dlg._crop_region() == (0, 420, 480, 360)
+    dlg._pan_by(-10_000, -10_000)  # far up-left -> clamps to page − crop
+    assert dlg._crop_region() == (1600 - 480, 1200 - 360, 480, 360)
+
+
+@pytest.mark.gui
+def test_denoise_loupe_rapid_pans_deliver_only_the_latest_render(qtbot, fake_denoise) -> None:
+    """Latest-wins: three overlapping ~150 ms renders (a region change
+    between kicks) deliver EXACTLY ONE frame — the LAST region's — and
+    every stale generation is dropped."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()  # silence the construction-time initial render
+    assert dlg._preview_gen == 0
+
+    fake_denoise.sleep_s = 0.15  # model the seconds-scale fastNlMeans cost
+    dlg._render_preview_now()  # gen 1 — slow, still in flight
+    dlg._pan_by(100, 0)  # region change between kicks
+    dlg._render_preview_now()  # gen 2 — newer
+    dlg._pan_by(0, 100)  # region change between kicks
+    dlg._render_preview_now()  # gen 3 — THE latest
+    assert dlg._preview_gen == 3
+    dlg._preview_timer.stop()  # the pans re-armed it; keep the test hermetic
+
+    x, y, cw, ch = dlg._crop_region()
+    assert (x, y) == (460, 320), "the last region must be the panned window"
+
+    qtbot.waitUntil(lambda: bool(frames), timeout=5000)
+    qtbot.wait(400)  # settle: every remaining worker drains (3x150ms < this)
+
+    assert len(frames) == 1, (
+        f"exactly ONE frame (the newest generation's) may be delivered, "
+        f"got {len(frames)}"
+    )
+    crop, _params = fake_denoise.calls[-1]
+    assert np.array_equal(frames[0], crop), "the delivered frame is the LAST region's render"
+    assert np.array_equal(crop, page[y : y + ch, x : x + cw])
+    assert dlg._preview_gen == 3
+
+
+@pytest.mark.gui
+def test_denoise_dialog_stays_responsive_during_a_render(qtbot, fake_denoise) -> None:
+    """The GUI thread is never blocked by a Denoise render: while a ~400 ms
+    worker is in flight, a 20 ms probe QTimer keeps ticking through a
+    250 ms wait and NO frame has arrived yet — the event loop never
+    starved; delivery then lands via the loop."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()  # drive the render manually
+
+    fake_denoise.sleep_s = 0.4
+    dlg._render_preview_now()  # the async kick — returns immediately
+
+    ticks: list[int] = []
+    probe = QTimer()
+    probe.setInterval(20)  # the ~60fps-responsiveness probe
+    probe.timeout.connect(lambda: ticks.append(1))
+    probe.start()
+
+    qtbot.wait(250)  # the worker is mid-sleep the whole window
+    probe.stop()
+    assert not frames, "no frame may arrive while the render is in flight"
+    assert len(ticks) >= 8, (
+        f"the GUI loop starved during the render: only {len(ticks)} probe "
+        f"ticks in 250 ms (expected ~12)"
+    )
+
+    qtbot.waitUntil(lambda: bool(frames), timeout=3000)
+    assert frames[-1].shape == (360, 480, 3)
+
+
+@pytest.mark.gui
+def test_denoise_loupe_letterboxes_when_pane_exceeds_page(qtbot, fake_denoise) -> None:
+    """A 240x320 page inside the 480x360 pane letterboxes: the frame stays
+    (360, 480, 3), the interior is the denoised FULL page centered at
+    offset (80, 60), and the padding is the dialog chrome color
+    (35, 35, 40)."""
+    page = _big_grain_page(240, 320, seed=21)  # 240 rows x 320 cols
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()
+
+    x, y, cw, ch = dlg._crop_region()
+    assert (x, y, cw, ch) == (0, 0, 320, 240), "crop = min(pane, page) per axis"
+
+    dlg._render_preview_now()
+    qtbot.waitUntil(lambda: bool(frames), timeout=5000)
+
+    frame = frames[-1]
+    assert frame.shape == (360, 480, 3)
+    crop, _params = fake_denoise.calls[-1]
+    assert np.array_equal(crop, page), "the whole (tiny) page is the crop"
+    # Interior: the denoised full page, centered — (480−320)//2 = 80,
+    # (360−240)//2 = 60.
+    interior = frame[60:60 + 240, 80:80 + 320]
+    assert np.array_equal(interior, crop)
+    # The ring just outside the interior is already padding.
+    assert (frame[59, 80:400] == (35, 35, 40)).all()
+    assert (frame[300, 80:400] == (35, 35, 40)).all()
+    assert (frame[60:300, 79] == (35, 35, 40)).all()
+    # And the four corners carry the pad color.
+    for py, px in ((0, 0), (0, 479), (359, 0), (359, 479)):
+        assert (frame[py, px] == (35, 35, 40)).all(), (
+            f"corner ({py}, {px}) must be the (35, 35, 40) chrome pad"
+        )
+
+
+@pytest.mark.gui
+def test_denoise_preview_note_says_1to1_drag_to_pan(qtbot, fake_denoise) -> None:
+    """The helper note pins the new behavior (\"Preview 1:1 — drag to pan\"):
+    no more 'reduced resolution' copy; the debounce stays 300 ms; the pane
+    is fixed 480x360 from birth; the downscale machinery is gone."""
+    dlg = DenoiseDialog()
+    qtbot.addWidget(dlg)
+
+    text = dlg.preview_note.text()
+    assert "1:1" in text and "drag" in text.lower()
+    assert "reduc" not in text.lower(), "the reduced-resolution copy must be gone"
+    assert dlg._preview_timer.interval() == 300, "the debounce stays 300 ms"
+    assert (dlg.loupe_pane.width(), dlg.loupe_pane.height()) == (480, 360), (
+        "the loupe pane is fixed 480x360 (no layout dependence)"
+    )
+    assert not hasattr(denoise_dialog, "_PREVIEW_LONG_EDGE"), (
+        "the downscale long-edge constant must be deleted"
+    )
+    assert not hasattr(dlg, "_downscale"), "the downscale helper must be deleted"
+
+
+# ===========================================================================
+# quick-260927-gde — reworked honest pins (downscaled preview -> 1:1 loupe)
+# ===========================================================================
+
+
+@pytest.mark.gui
+def test_denoise_dialog_preview_is_debounced_1to1(qtbot) -> None:
     """Two rapid value changes render exactly ONE preview after the ~300 ms
-    debounce window (single-shot QTimer restart semantics), and the frame's
-    long edge is ~= 800 px on a large page (the downscale contract)."""
+    debounce window (single-shot QTimer restart semantics), and the frame
+    is the 1:1 loupe pane size (360, 480, 3) — the downscale contract is
+    gone (quick-260929-ur9). Runs on the REAL denoise op."""
     page = _big_grain_page()
     frames: list[np.ndarray] = []
     dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
     qtbot.addWidget(dlg)
     dlg.show()
-    qtbot.wait(450)  # the construction-time render lands after its debounce
-    initial_count = len(frames)
-    assert initial_count == 1, f"exactly one initial render, got {initial_count}"
+    qtbot.waitUntil(lambda: len(frames) == 1, timeout=8000)  # construction render
+    assert len(frames) == 1, "exactly one initial render"
 
     # Two rapid changes inside the debounce window: the single-shot timer
     # RESTARTS on the second change (no intermediate render fired).
@@ -119,31 +394,33 @@ def test_denoise_dialog_preview_is_debounced_and_downscaled(qtbot) -> None:
     dlg.strength_spin.setValue(18)
     assert dlg._preview_timer.isActive()
     qtbot.wait(120)  # well inside the 300 ms window since the last change
-    assert len(frames) == initial_count, "no render may fire inside the window"
-    qtbot.wait(400)  # past the debounce now
+    assert len(frames) == 1, "no render may fire inside the window"
 
-    assert len(frames) == initial_count + 1, (
-        f"two rapid changes must collapse to ONE debounced render "
-        f"(got {len(frames) - initial_count})"
-    )
+    qtbot.waitUntil(lambda: len(frames) == 2, timeout=8000)  # past the debounce
     frame = frames[-1]
-    long_edge = max(frame.shape[0], frame.shape[1])
-    assert long_edge <= 800, f"preview must be downscaled (~800 px long edge), got {long_edge}"
+    assert frame.shape == (360, 480, 3), (
+        f"preview must be the 1:1 pane-size loupe frame, got {frame.shape}"
+    )
 
 
 @pytest.mark.gui
 def test_denoise_dialog_is_pure_collector(qtbot) -> None:
     """The dialog holds the caller's page image UNMUTATED and mutates no
     external state across a preview + reject cycle — it collects, it never
-    commits (the CurvesDialog collector discipline)."""
+    commits (the CurvesDialog collector discipline). The frame arrives
+    ASYNC now: the direct ``_render_preview_now()`` kick is awaited via
+    ``qtbot.waitUntil`` (the worker got a detached copy, so purity also
+    pins the thread-boundary law)."""
     page = _big_grain_page(240, 320, seed=9)
     snapshot = page.copy()
     frames: list[np.ndarray] = []
     dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
     qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()  # drive the render manually, no debounce wait
 
     dlg.strength_spin.setValue(16)
-    dlg._render_preview_now()  # direct render — no modal loop
+    dlg._render_preview_now()  # direct render kick — no modal loop
+    qtbot.waitUntil(lambda: bool(frames), timeout=8000)
     dlg.reject()
 
     assert np.array_equal(page, snapshot), "the held page image must be untouched"
@@ -151,37 +428,47 @@ def test_denoise_dialog_is_pure_collector(qtbot) -> None:
     # canvas reference exists on the dialog at all.
     assert not hasattr(dlg, "canvas")
     assert frames, "the direct render should have produced a frame"
+    assert frames[-1].shape == (360, 480, 3)
 
 
 @pytest.mark.gui
 def test_denoise_dialog_finished_stops_debounce_timer(qtbot) -> None:
-    """Finishing the dialog STOPS the debounce timer (M-1, 260927-gde
-    review): the wrapper outlives exec() (parented to MainWindow), so an
-    orphan preview render firing after accept()/reject() would paint a
-    stale downscaled frame over the just-applied full-res result (or the
-    restored base on Cancel). Armed timer + close -> timer inactive and
-    the preview_callback receives NO further calls."""
+    """Finishing the dialog STOPS the debounce timer AND invalidates any
+    in-flight render (M-1, extended to async in quick-260929-ur9): the
+    wrapper outlives exec() (parented to MainWindow), so an orphan preview
+    render firing after accept()/reject() would paint a stale loupe frame
+    over the just-applied full-res result (or the restored base on Cancel).
+    Armed timer + in-flight worker + close -> timer inactive, the generation
+    bumped, and the preview_callback receives NO further calls — not even
+    from the worker that was mid-flight at close."""
     page = _big_grain_page(240, 320, seed=11)
     frames: list[np.ndarray] = []
     dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
     qtbot.addWidget(dlg)
     dlg.show()
-    qtbot.wait(450)  # the construction-time render lands after its debounce
-    initial_count = len(frames)
-    assert initial_count == 1, f"exactly one initial render, got {initial_count}"
+    dlg._preview_timer.stop()  # silence the construction-time initial render
+    assert len(frames) == 0
 
     # Arm the debounce with a spin change...
     dlg.strength_spin.setValue(17)
     assert dlg._preview_timer.isActive()
-    # ...then close the dialog (no exec()): finish must stop the timer.
+    # ...and put a worker in flight, then close the dialog (no exec()):
+    # the ONE finished signal must stop the timer AND bump the generation.
+    dlg._render_preview_now()
+    gen_in_flight = dlg._preview_gen
+    assert gen_in_flight >= 1, "a render was kicked"
     dlg.close()
 
     assert not dlg._preview_timer.isActive(), (
         "the debounce timer must be stopped when the dialog finishes"
     )
-    # Hand control back to the event loop — the window in which the orphan
-    # fire WOULD have landed before the fix — and assert silence.
-    qtbot.wait(500)
-    assert len(frames) == initial_count, (
-        "no preview render may fire after the dialog has finished"
+    assert dlg._preview_gen > gen_in_flight, (
+        "finishing must invalidate the in-flight generation (M-1 async)"
+    )
+    # Hand control back to the event loop well past the point where the
+    # in-flight worker's real denoise (a fast 240x320 gray page) would have
+    # landed — and assert total silence.
+    qtbot.wait(1500)
+    assert len(frames) == 0, (
+        "no preview render may fire or deliver after the dialog has finished"
     )
