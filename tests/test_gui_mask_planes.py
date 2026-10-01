@@ -264,7 +264,7 @@ def test_composite_is_manual_union_auto_gated_erase(qtbot) -> None:
 def test_erase_ledger_survives_redilate(qtbot) -> None:
     """THE ledger invariant (RESEARCH §10, the phase's load-bearing
     regression): an erased false positive never resurrects across a
-    re-dilate — recomposition is always (manual | auto) & ~erase with the
+    re-dilate — recomposition is always manual | (auto & ~erase) with the
     ledger retained, so a differently-grown auto plane still misses the
     erased pixel."""
     w, h = 40, 30

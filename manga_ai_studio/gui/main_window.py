@@ -6820,7 +6820,8 @@ class MainWindow(QMainWindow):
 
         08.1 D-03 one-shot fill+LaMa: the worker does fill (low-std Auto +
         forced_fill via median_color) + patched LaMa (high-std Auto + always +
-        manual minus erase) in one shot with ONE undo entry. Fill is baked
+        manual — erase gates only the auto plane) in one shot with ONE undo
+        entry. Fill is baked
         into the page image, not the overlay, and LaMa input is capped at
         max_inpaint_resolution via inpaint_patches (one patch live at a time).
 

@@ -262,9 +262,11 @@ def _run_batch_task(
                 # QImage (the existing precedented off-thread construction).
                 # A page with zero boxes derives an EMPTY auto binary — the
                 # same persistence shape, so the clean-stage D-03 passthrough
-                # extends naturally. manual/erase stay None (batch pages have
-                # no hand strokes). page.boxes = merged — never the fresh
-                # detected list alone (WR-01: user boxes survive).
+                # extends naturally. manual/erase start None here (fresh
+                # detection); a page carrying packed planes from interactive
+                # edits composes them via unpack_binary in the boxed branch
+                # below (quick-261001-gz8). page.boxes = merged — never the
+                # fresh detected list alone (WR-01: user boxes survive).
                 page.boxes = merged
                 page.raw_detected_mask = pack_binary(derivation.raw_binary)
                 page.auto_mask = pack_binary(derivation.auto_binary)
@@ -514,9 +516,10 @@ def batch_detect_and_clean(
     Phase 8 (plan 08-09, D-04): the detect stage persists per-page boxes +
     the packed raw/auto plane slots and the composite ``ImageFile.mask`` is the
     BOX-CONSTRAINED derivation (D-02: detected content outside boxes never
-    reaches the saved mask). The clean stage is UNCHANGED — it reads
-    ``mask_to_numpy_binary(page.mask)``, which is now the constrained
-    composite, so the LaMa call is untouched. ``masker_conf`` is supplied by
+    reaches the saved mask). The clean stage is UNCHANGED for legacy flat
+    masks — it reads ``mask_to_numpy_binary(page.mask)``; pages with boxes
+    instead compose ``manual | (auto & ~erase)`` from the packed plane slots
+    (the plan-08 composition, quick-261001-gz8). ``masker_conf`` is supplied by
     ``MainWindow._dispatch_batch`` from the profile.
     """
     det_model = backend_factory("detection", det_backend)
