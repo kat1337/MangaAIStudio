@@ -1069,6 +1069,114 @@ def test_batch_empty_branch_and_headless(tmp_path, monkeypatch) -> None:
 
 
 # ===========================================================================
+# quick-261001-gz8 — the batch worker composes manual | (auto & ~erase) and
+# actually READS the packed manual/erase plane blobs (the plan-check BLOCKER:
+# the old mask_to_numpy_binary-on-packed read raised AttributeError inside
+# the try/except and silently dropped ALL manual strokes).
+# ===========================================================================
+
+
+@pytest.mark.unit
+def test_batch_clean_reads_packed_planes_and_composes_manual_unconditionally(
+    tmp_path, monkeypatch
+) -> None:
+    """quick-261001-gz8 batch mirror pin: a page carrying PACKED
+    ``mask_manual``/``mask_erase`` blobs (``pack_binary`` output — the
+    production D-11 shape written at page switch) with erase overlapping
+    manual must reach the inpaint model with the erased-over MANUAL pixels
+    present (D-01 — manual is unconditional) and the ledger-marked AUTO
+    pixels absent.
+
+    Pre-fix this fails twice over: the packed read silently zeros both
+    planes (AttributeError swallowed), and the old
+    ``np.where(erase > 0, 0, manual | auto)`` subtracts the ledger from
+    manual too."""
+    from panelcleaner.structures import Box
+
+    from manga_ai_studio.core.box_model import DETECTED, PageBox
+    from manga_ai_studio.core.mask_planes import pack_binary
+
+    src = tmp_path / "chapter"
+    src.mkdir(parents=True)
+    # 40x40 white page; a high-std box (30) contributes AUTO content at
+    # (25,5)-(35,15) — AWAY from the manual stroke so the three regions
+    # (manual-only, auto-only, ledger-marked) are disjoint.
+    Image.new("RGB", (40, 40), (255, 255, 255)).save(src / "page1.png")
+    m_high = _make_box_mask(10, 10)
+    pb_high = PageBox(
+        box=Box(25, 5, 35, 15), origin=DETECTED, mask=m_high, std_dev=30.0, inpaint_override=None
+    )
+    page = ImageFile(path=src / "page1.png")
+    page.boxes = [pb_high]
+
+    h = w = 40
+    # MANUAL stroke at top-left — PACKED, the production shape.
+    manual = np.zeros((h, w), dtype=np.uint8)
+    manual[7:13, 7:13] = 255
+    page.mask_manual = pack_binary(manual)
+    # ERASE ledger: over the manual stroke (D-01 pin) AND a stripe over the
+    # auto box (the ledger gates auto). PACKED.
+    erase = np.zeros((h, w), dtype=np.uint8)
+    erase[7:13, 7:13] = 255
+    erase[8:10, 28:31] = 255
+    page.mask_erase = pack_binary(erase)
+
+    class _MaskRecorder:
+        def __init__(self) -> None:
+            self.calls: list[tuple[np.ndarray, np.ndarray]] = []
+            self.load_calls = 0
+
+        def load(self, p, device="auto") -> None:
+            self.load_calls += 1
+
+        def inpaint(self, image_rgb: np.ndarray, mask_binary: np.ndarray) -> np.ndarray:
+            self.calls.append((image_rgb.copy(), mask_binary.copy()))
+            out = image_rgb.copy()
+            for c in range(3):
+                out[:, :, c] = np.where(mask_binary > 0, 55, out[:, :, c])
+            return out
+
+    inp = _MaskRecorder()
+
+    def _factory(kind: str, backend: str):
+        if kind == "inpainting":
+            return inp
+        raise AssertionError(f"unexpected kind {kind}")
+
+    monkeypatch.setattr("manga_ai_studio.core.batch_runner.backend_factory", _factory)
+
+    summary = batch_clean(
+        [page],
+        inp_model_path=Path("fake.pt"),
+        inp_backend="torch",
+        cleaned_dir=src / "cleaned",
+        max_inpaint_size=(2048, 2048),
+        progress_callback=None,
+        abort_flag=None,
+    )
+
+    assert summary == {"ok": 1, "failed": [], "total": 1}
+    assert len(inp.calls) == 1, "the manual stroke must reach LaMa"
+    _, received_mask = inp.calls[0]
+    # The erased-over MANUAL pixels ARE in the mask the model received
+    # (D-01 — manual is unconditional; the packed read actually worked).
+    assert received_mask[10, 10] == 255, (
+        "erased-over manual pixels must survive into the inpaint mask"
+    )
+    # Auto-only pixels stay in; ledger-marked AUTO pixels stay OUT (the
+    # erase stripe at rows 8:10, cols 28:31 sits inside the auto box).
+    assert received_mask[12, 32] == 255, "auto-only pixels stay in the mask"
+    assert received_mask[9, 29] == 0, "ledger-marked auto pixels stay OUT"
+    # Full equality against the new formula (auto derived from the same
+    # independently-tested compose_auto_binary the worker calls).
+    from manga_ai_studio.core.detection_boxes import compose_auto_binary
+
+    expected_auto = compose_auto_binary([pb_high], 15.0, (w, h))
+    expected = manual | (expected_auto & ~erase)
+    np.testing.assert_array_equal(received_mask, expected)
+
+
+# ===========================================================================
 # quick-260903-lm6 — the profile's min detection confidence reaches the
 # detector via configure() BEFORE load(), at every batch det-model site
 # ===========================================================================

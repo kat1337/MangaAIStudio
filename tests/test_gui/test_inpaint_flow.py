@@ -3,7 +3,7 @@
 TDD RED: these tests encode the D-03 one-shot fill+patched LaMa contract.
 They MUST fail before the worker is rewired and pass after.
 
-- Worker path split: fill_specs = will_fill/forced_fill, inpaint_binary = (manual|high-std Auto|always) & ~erase
+- Worker path split: fill_specs = will_fill/forced_fill, inpaint_binary = manual | (high-std Auto|always & ~erase) — manual always inpaints (D-01; quick-261001-gz8: erase gates only auto)
 - Fill application: convert_mask_to_rgba + alpha_composite + paste pixel-exact
 - Patched delegation: max 2048 cap, large pages use inpaint_patches, small page fast path
 - Single undo contract: worker returns image+bbox union, finish pushes once, bbox composite, status fill vs inpaint
@@ -96,19 +96,25 @@ def _open_page_window(qtbot, tmp_path):
 
 
 class _FakeModel:
-    """Fake inpaint model that asserts cap and records calls."""
+    """Fake inpaint model that asserts cap and records calls.
+
+    quick-261001-gz8: also captures a ``.copy()`` of every mask array the
+    model receives, so tests can pin the worker's composition mirror."""
     def __init__(self, max_size=(2048, 2048), fill=77):
         self.max_size = max_size
         self.fill = fill
         self.calls = []
+        self.mask_copies = []
         self.loaded = False
-    def load(self, path, device="cpu"):
+    def load(self, path, device="cpu") -> None:
         self.loaded = True
     def inpaint(self, image_rgb, mask_binary):
         h, w = image_rgb.shape[:2]
         mw, mh = self.max_size
         assert w <= mw and h <= mh, f"input {w}x{h} exceeds cap {mw}x{mh}"
         self.calls.append((image_rgb.shape, mask_binary.shape if hasattr(mask_binary, 'shape') else None))
+        if hasattr(mask_binary, 'copy'):
+            self.mask_copies.append(mask_binary.copy())
         # Return distinct fill for detection
         out = np.full(image_rgb.shape, self.fill, dtype=np.uint8)
         return out
@@ -123,7 +129,8 @@ def test_worker_path_split_fill_vs_inpaint(qtbot, tmp_path):
     """Low-std Auto and fill override produce fill_specs and are absent from inpaint_binary.
 
     Spec: will_fill/forced_fill -> fill_specs, will_inpaint/forced_inpaint -> inpaint_binary,
-    never neither, manual always inpaint minus erase.
+    never neither, manual always inpaint (quick-261001-gz8: the erase ledger
+    gates ONLY the auto plane — an erased-over MANUAL pixel still inpaints).
     Uses deterministic PIL masks and synthetic std_dev/overrides without a real model.
     """
     window = _make_window(qtbot, tmp_path)
@@ -165,7 +172,9 @@ def test_worker_path_split_fill_vs_inpaint(qtbot, tmp_path):
     # Build inpaint_binary with manual/erase
     manual_arr = manual_bin
     erase_arr = erase_bin
-    inpaint_binary = np.where(erase_arr > 0, np.uint8(0), (manual_arr | auto_bin))
+    # quick-261001-gz8: the worker composes manual | (auto & ~erase) — the
+    # erase ledger gates ONLY the auto plane (mirrors canvas.recompose_mask).
+    inpaint_binary = manual_arr | (auto_bin & ~erase_arr)
 
     # low-std Auto box region (10,10)-(20,20) should NOT be in inpaint_binary (it's fill)
     assert inpaint_binary[15, 15] == 0, "low-std Auto box should be absent from inpaint_binary"
@@ -177,9 +186,12 @@ def test_worker_path_split_fill_vs_inpaint(qtbot, tmp_path):
     assert inpaint_binary[35, 35] == 255, "forced_inpaint should be in inpaint_binary"
     # never box region should be 0
     assert inpaint_binary[55, 55] == 0, "never box should be absent"
-    # manual region (2,2) should be inpaint except erased (6,6) should be 0
+    # manual region (2,2) should be inpaint AND the erased-over manual pixel
+    # (6,6) too — quick-261001-gz8: manual is unconditional, erase gates auto only
     assert inpaint_binary[2, 2] == 255, "manual stroke should be in inpaint_binary"
-    assert inpaint_binary[6, 6] == 0, "erased pixel should be absent from inpaint_binary"
+    assert inpaint_binary[6, 6] == 255, (
+        "erased-over MANUAL pixel must STILL inpaint (D-01 — erase gates only auto)"
+    )
 
     # Now exercise worker: it should internally do the same partition and
     # produce fill + inpaint result. We call the new worker path.
@@ -203,11 +215,19 @@ def test_worker_path_split_fill_vs_inpaint(qtbot, tmp_path):
     # We can check last call's mask shape and that fill regions are 0 in the mask passed to inpaint
     # For small page, patch is whole page, mask is inpaint_binary
     assert len(fake.calls) >= 1
-    # Find the first call's mask (patch mask) - for whole page it's full inpaint_binary cropped
-    # Since page is 100x100 and max 2048, it's whole page, so mask should equal inpaint_binary
-    # Check low-fill region not in mask
-    # fake.calls[0] is (image_shape, mask_shape) - we stored shapes, not arrays. Need to capture arrays.
-    # Instead, use a recording fake that stores copy of mask array.
+    # quick-261001-gz8: the captured-mask pin — the fake recorded a .copy()
+    # of the mask the model actually received; the whole page fits the cap,
+    # so it IS the worker's inpaint_binary. The erased-over MANUAL pixel
+    # (6,6) must be present (manual unconditional), pinning the
+    # main_window.py composition mirror end-to-end.
+    assert len(fake.mask_copies) >= 1
+    worker_mask = fake.mask_copies[0]
+    assert worker_mask.shape == (page_h, page_w)
+    assert worker_mask[6, 6] == 255, (
+        "the worker must hand LaMa the erased-over manual pixel (D-01)"
+    )
+    assert worker_mask[15, 15] == 0, "fill regions must stay out of the LaMa mask"
+    np.testing.assert_array_equal(worker_mask, inpaint_binary)
 
 @pytest.mark.gui
 def test_fill_application_pixel_exact(qtbot, tmp_path):

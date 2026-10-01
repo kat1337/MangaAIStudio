@@ -70,7 +70,7 @@ from typing import TYPE_CHECKING
 from manga_ai_studio.adapters.factory import backend_factory
 from manga_ai_studio.core.image_io import passthrough_original, save_image_optimized
 from manga_ai_studio.core.inpaint_patching import inpaint_patches
-from manga_ai_studio.core.mask_planes import pack_binary
+from manga_ai_studio.core.mask_planes import pack_binary, unpack_binary
 
 if TYPE_CHECKING:
     from manga_ai_studio.core.detection_boxes import (
@@ -300,23 +300,28 @@ def _run_batch_task(
                         auto_bin = compose_auto_binary(page.boxes, threshold, page_size)
                     except Exception:
                         auto_bin = np.zeros((h, w), dtype=np.uint8)
-                    # In real canvas manual/erase would be packed planes, but batch pages have no strokes (D-04).
-                    # Keep manual/erase zero, but allow future ImageFile extension: if page has manualMask etc, use it.
+                    # quick-261001-gz8: ImageFile.mask_manual/mask_erase carry
+                    # PACKED 1-bit plane blobs (pack_binary output, written by
+                    # the D-11 page-switch seam at main_window.py:2822-2825) —
+                    # NOT QImages. Read them via unpack_binary against the
+                    # page dims; a legacy odd-length blob degrades gracefully
+                    # to zeros (the old mask_to_numpy_binary-on-packed read
+                    # raised AttributeError inside this try/except and
+                    # silently dropped ALL manual strokes).
                     try:
-                        if getattr(page, "mask_manual", None) is not None and page.mask_manual is not None:
-                            manual_bin = mask_to_numpy_binary(page.mask_manual)
-                            if manual_bin.shape != (h, w):
-                                manual_bin = np.zeros((h, w), dtype=np.uint8)
+                        if getattr(page, "mask_manual", None) is not None:
+                            manual_bin = unpack_binary(page.mask_manual, h, w)
                     except Exception:
                         manual_bin = np.zeros((h, w), dtype=np.uint8)
                     try:
-                        if getattr(page, "mask_erase", None) is not None and page.mask_erase is not None:
-                            erase_bin = mask_to_numpy_binary(page.mask_erase)
-                            if erase_bin.shape != (h, w):
-                                erase_bin = np.zeros((h, w), dtype=np.uint8)
+                        if getattr(page, "mask_erase", None) is not None:
+                            erase_bin = unpack_binary(page.mask_erase, h, w)
                     except Exception:
                         erase_bin = np.zeros((h, w), dtype=np.uint8)
-                    inpaint_binary = np.where(erase_bin > 0, np.uint8(0), (manual_bin | auto_bin)).astype(np.uint8)
+                    # quick-261001-gz8: mirror the canvas composite — the
+                    # erase ledger gates ONLY the auto plane (D-01: manual
+                    # strokes are unconditional).
+                    inpaint_binary = (manual_bin | (auto_bin & ~erase_bin)).astype(np.uint8)
                 else:
                     # Legacy pages without boxes (pre-Phase 8): fall back to flat mask
                     if page.mask is not None:

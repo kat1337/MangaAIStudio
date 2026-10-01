@@ -6952,7 +6952,8 @@ class MainWindow(QMainWindow):
         - compute threshold from masker_conf (profile),
         - build fill_specs and inpaint_binary from snapshot using
           compose_fill_specs / compose_auto_binary siblings plus manual/erase
-          numpy composition (manual|auto & ~erase mirroring canvas.recompose_mask),
+          numpy composition (manual | (auto & ~erase) mirroring
+          canvas.recompose_mask — quick-261001-gz8: erase gates only auto),
         - run fill pass headlessly via PIL convert_mask_to_rgba+alpha_composite+paste
           if fill_specs non-empty,
         - then run inpaint_patches if inpaint_binary any else skip LaMa,
@@ -7080,13 +7081,15 @@ class MainWindow(QMainWindow):
             auto_bin = compose_auto_binary(boxes_snapshot, threshold, page_size)  # type: ignore[arg-type]
         except Exception:
             auto_bin = np.zeros((h, w), dtype=np.uint8)
-        # Manual/erase composition: (manual | auto) & ~erase  — mirror canvas.recompose_mask
+        # Manual/erase composition: manual | (auto & ~erase) — mirror
+        # canvas.recompose_mask (quick-261001-gz8: the erase ledger gates
+        # ONLY the auto plane; manual strokes are unconditional per D-01).
         # Ensure auto_bin is uint8 0/255
         try:
             auto_bin = np.asarray(auto_bin, dtype=np.uint8)
         except Exception:
             auto_bin = np.zeros((h, w), dtype=np.uint8)
-        inpaint_binary = np.where(erase_bin > 0, np.uint8(0), (manual_bin | auto_bin))
+        inpaint_binary = manual_bin | (auto_bin & ~erase_bin)
         # Ensure uint8
         inpaint_binary = inpaint_binary.astype(np.uint8)
 
