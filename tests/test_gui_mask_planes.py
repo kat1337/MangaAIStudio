@@ -5,12 +5,13 @@ is recomposed from three planes — a derived auto binary (``_auto_bin``), a
 manual-stroke QImage (``_mask_manual``), and an erase-ledger QImage
 (``_mask_erase``):
 
-    composite = (manual | auto) & ~erase
+    composite = manual | (auto & ~erase)
 
-Hand strokes always inpaint (D-01), detected content is discardable/
-re-dilatable without touching strokes (D-02/D-07/D-08), and an eraser's effect
-survives recomposition (the ledger invariant — the single most load-bearing
-regression of the phase per RESEARCH §10).
+Hand strokes always inpaint (D-01 — the manual plane is unconditional),
+detected content is discardable/re-dilatable without touching strokes
+(D-02/D-07/D-08), and an eraser's effect survives recomposition (the ledger
+gates ONLY the auto plane; erase strokes also destructively clear the manual
+plane — quick-261001-gz8).
 
 Task 1 covers the canvas plane model itself (planes driven directly with
 hand-set contents + the real stroke helpers). Task 2 adds the plane-aware
@@ -234,9 +235,14 @@ def test_history_manager_mask_stack_packed_round_trip() -> None:
 
 
 @pytest.mark.gui
-def test_composite_equals_manual_or_auto_minus_erase(qtbot) -> None:
-    """The displayed composite is exactly (manual | auto) & ~erase for
-    hand-set plane contents (driven directly via set_planes)."""
+def test_composite_is_manual_union_auto_gated_erase(qtbot) -> None:
+    """The displayed composite is exactly manual | (auto & ~erase) for
+    hand-set plane contents (driven directly via set_planes).
+
+    quick-261001-gz8: the erase ledger gates ONLY the auto plane (D-01 —
+    the manual plane is unconditional). This fixture's erase rect sits
+    INSIDE the manual region, so the manual hole is GONE under the new
+    formula while the auto region keeps any ledger hole."""
     w, h = 40, 30
     canvas = _canvas_with_page(qtbot, w, h)
     manual_bin = _rect_bin(w, h, 2, 2, 12, 10)
@@ -245,8 +251,13 @@ def test_composite_equals_manual_or_auto_minus_erase(qtbot) -> None:
     canvas.set_planes(
         _plane_from_bin(manual_bin), _plane_from_bin(erase_bin), auto_bin
     )
-    expected = (manual_bin | auto_bin) & ~erase_bin
+    expected = manual_bin | (auto_bin & ~erase_bin)
     np.testing.assert_array_equal(mask_to_numpy_binary(canvas.get_mask()), expected)
+    # The manual hole is GONE (the erase rect sits inside manual — manual is
+    # unconditional, the ledger no longer subtracts from it).
+    assert mask_to_numpy_binary(canvas.get_mask())[5, 5] == 255, (
+        "erased-over MANUAL content must survive (D-01)"
+    )
 
 
 @pytest.mark.gui
@@ -368,7 +379,10 @@ def test_eraser_stroke_dual_writes_ledger_plane(qtbot) -> None:
     """Pitfall 13-11: an erase stroke must ALSO write the erase ledger (with
     normal red composition) or its effect is lost on the next recompose. The
     display composite keeps CompositionMode_Clear semantics live; the manual
-    plane is untouched by an erase."""
+    plane is untouched here because the fixture's manual plane is EMPTY
+    (clear-on-empty is empty — the dual-write pin
+    ``test_erase_stroke_dual_writes_clear_and_ledger`` carries the real
+    destructive-clear coverage on seeded manual content)."""
     w, h = 60, 40
     canvas = _canvas_with_page(qtbot, w, h)
     auto_bin = _rect_bin(w, h, 10, 10, 50, 30)
@@ -381,12 +395,176 @@ def test_eraser_stroke_dual_writes_ledger_plane(qtbot) -> None:
     ledger_bin = mask_to_numpy_binary(canvas._mask_erase)
     assert ledger_bin.any(), "the erase stroke must MARK pixels in the ledger"
     assert not mask_to_numpy_binary(canvas._mask_manual).any(), (
-        "an erase stroke must not touch the manual plane"
+        "an erase stroke on an EMPTY manual plane leaves it empty (the "
+        "destructive clear on empty content is a no-op)"
     )
     composite = mask_to_numpy_binary(canvas.get_mask())
     assert composite[20, 20] == 0, "erased pixels are gone from the composite"
     assert composite[15, 45] == 255, "non-erased auto content survives"
     np.testing.assert_array_equal(composite, auto_bin & ~ledger_bin)
+
+
+# ---------------------------------------------------------------------------
+# quick-261001-gz8 — repaint-over-erased survives commit + destructive dual-write
+# ---------------------------------------------------------------------------
+
+
+def _drive_rect_drag(
+    canvas: EditorCanvas, x0: float, y0: float, x1: float, y1: float
+) -> None:
+    """Drive a real press-release RECTANGLE drag through the canvas handlers."""
+    canvas._begin_paint(_mouse_event(canvas, x0, y0, QEvent.Type.MouseButtonPress))
+    canvas._advance_paint(QPointF(x1, y1))
+    canvas._end_paint(_mouse_event(canvas, x1, y1, QEvent.Type.MouseButtonRelease))
+
+
+def _drive_lasso_stroke(
+    canvas: EditorCanvas, pts: list[tuple[float, float]]
+) -> None:
+    """Drive a real lasso stroke: press at pts[0], advance through the rest,
+    release at the last point (closing the path and filling)."""
+    x0, y0 = pts[0]
+    canvas._begin_paint(_mouse_event(canvas, x0, y0, QEvent.Type.MouseButtonPress))
+    for sx, sy in pts[1:]:
+        canvas._advance_paint(QPointF(sx, sy))
+    xn, yn = pts[-1]
+    canvas._end_paint(_mouse_event(canvas, xn, yn, QEvent.Type.MouseButtonRelease))
+
+
+def _erase_over_region(
+    canvas: EditorCanvas, x0: float, y0: float, x1: float, y1: float
+) -> None:
+    """Erase a stroke over [x0,y0]-[x1,y1] with the ERASER tool (the E tool)."""
+    canvas.set_tool(ToolMode.ERASER)
+    canvas.set_brush_size(6)
+    _drive_brush_stroke(canvas, x0, y0, x1, y1)
+
+
+@pytest.mark.gui
+def test_brush_repaint_over_erased_area_survives_commit(qtbot) -> None:
+    """quick-261001-gz8 (THE user bug): after autodetect + E-tool erase, a
+    B-tool repaint over the same area must SURVIVE the stroke-commit
+    recompose (``_end_paint`` -> ``recompose_mask`` — the exact point where
+    the old ``(manual | auto) & ~erase`` formula erased the fresh stroke)."""
+    w, h = 60, 40
+    canvas = _canvas_with_page(qtbot, w, h)
+    canvas.set_auto_binary(_rect_bin(w, h, 10, 10, 50, 30))
+    # Erase over the auto region (ledger the area).
+    _erase_over_region(canvas, 20, 20, 40, 20)
+    composite = mask_to_numpy_binary(canvas.get_mask())
+    assert composite[20, 30] == 0, "fixture sanity: the erase leg worked"
+    # Repaint the SAME region with the Brush.
+    canvas.set_tool(ToolMode.BRUSH)
+    canvas.set_brush_size(6)
+    _drive_brush_stroke(canvas, 20, 20, 40, 20)
+    after = mask_to_numpy_binary(canvas.get_mask())
+    assert after[20, 30] == 255, (
+        "the repaint must SURVIVE the commit recompose (manual is unconditional)"
+    )
+    assert after[25, 45] == 255, "non-erased auto content stays"
+
+
+@pytest.mark.gui
+def test_rectangle_repaint_over_erased_area_survives_commit(qtbot) -> None:
+    """quick-261001-gz8: the Rectangle tool repaint over an erased area must
+    survive the commit recompose (same dual-write commit path as Brush)."""
+    w, h = 60, 40
+    canvas = _canvas_with_page(qtbot, w, h)
+    canvas.set_auto_binary(_rect_bin(w, h, 10, 10, 50, 30))
+    _erase_over_region(canvas, 20, 20, 40, 20)
+    composite = mask_to_numpy_binary(canvas.get_mask())
+    assert composite[20, 30] == 0, "fixture sanity: the erase leg worked"
+    # Repaint with a Rectangle drag over the same region.
+    canvas.set_tool(ToolMode.RECTANGLE)
+    _drive_rect_drag(canvas, 15, 15, 45, 25)
+    after = mask_to_numpy_binary(canvas.get_mask())
+    assert after[20, 30] == 255, (
+        "the rect repaint must SURVIVE the commit recompose"
+    )
+    assert after[25, 45] == 255, "non-erased auto content stays"
+
+
+@pytest.mark.gui
+def test_lasso_repaint_over_erased_area_survives_commit(qtbot) -> None:
+    """quick-261001-gz8: the Lasso tool repaint over an erased area must
+    survive the commit recompose (same dual-write commit path)."""
+    w, h = 60, 40
+    canvas = _canvas_with_page(qtbot, w, h)
+    canvas.set_auto_binary(_rect_bin(w, h, 10, 10, 50, 30))
+    _erase_over_region(canvas, 20, 20, 40, 20)
+    composite = mask_to_numpy_binary(canvas.get_mask())
+    assert composite[20, 30] == 0, "fixture sanity: the erase leg worked"
+    # Repaint with a Lasso enclosing the same region.
+    canvas.set_tool(ToolMode.LASSO)
+    _drive_lasso_stroke(canvas, [(15, 15), (45, 15), (45, 25), (15, 25)])
+    after = mask_to_numpy_binary(canvas.get_mask())
+    assert after[20, 30] == 255, (
+        "the lasso repaint must SURVIVE the commit recompose"
+    )
+    assert after[25, 45] == 255, "non-erased auto content stays"
+
+
+@pytest.mark.gui
+@pytest.mark.parametrize("tool", ["brush", "rect", "lasso"])
+def test_erase_stroke_dual_writes_clear_and_ledger(qtbot, tool) -> None:
+    """quick-261001-gz8: an erase stroke DUAL-WRITES — the red ledger mark on
+    ``_mask_erase`` PLUS a destructive CompositionMode_Clear clear on
+    ``_mask_manual`` — at ALL THREE erase entry points (brush-move/click-dot
+    via ``_dual_write_stroke``, the RECT branch, and the LASSO branch of
+    ``_end_paint``). Parametrized so a missed entry-point edit cannot ship
+    green. (RECT/LASSO cases force ``_effective_eraser`` — production
+    activates erase via the ERASER tool / Brush+Shift only, but the branch
+    code under test is identical.)"""
+    w, h = 60, 40
+    canvas = _canvas_with_page(qtbot, w, h)
+    # Seed MANUAL content covering the whole stroked region.
+    manual_seed = _rect_bin(w, h, 5, 10, 55, 30)
+    canvas.set_planes(
+        _plane_from_bin(manual_seed), QImage(), np.zeros((h, w), np.uint8)
+    )
+    if tool == "brush":
+        canvas.set_tool(ToolMode.ERASER)
+        canvas.set_brush_size(6)
+        # A horizontal brush stroke paints a ±3px band -> a real 2D region.
+        _drive_brush_stroke(canvas, 15, 20, 45, 20)
+    elif tool == "rect":
+        canvas.set_tool(ToolMode.RECTANGLE)
+        original_eraser = canvas._effective_eraser
+        canvas._effective_eraser = lambda: True
+        try:
+            # A NON-degenerate rect (a zero-height rect paints nothing).
+            _drive_rect_drag(canvas, 15, 15, 45, 25)
+        finally:
+            canvas._effective_eraser = original_eraser
+    else:  # lasso
+        canvas.set_tool(ToolMode.LASSO)
+        original_eraser = canvas._effective_eraser
+        canvas._effective_eraser = lambda: True
+        try:
+            # A NON-degenerate polygon (a collapsed path fills nothing).
+            _drive_lasso_stroke(canvas, [(15, 15), (45, 15), (45, 25), (15, 25)])
+        finally:
+            canvas._effective_eraser = original_eraser
+
+    manual_after = mask_to_numpy_binary(canvas._mask_manual)
+    ledger_bin = mask_to_numpy_binary(canvas._mask_erase)
+    # (a) destructive clear: manual is 0 in the stroked region ...
+    assert manual_after[20, 30] == 0, (
+        f"erase must destructively CLEAR the manual plane ({tool})"
+    )
+    # ... but still 255 outside it (the untouched manual content survives).
+    assert manual_after[12, 30] == 255 and manual_after[27, 30] == 255, (
+        f"manual content outside the erase must survive ({tool})"
+    )
+    # (b) the ledger marks the region.
+    assert ledger_bin[20, 30] == 255, (
+        f"the erase ledger must MARK the erased region ({tool})"
+    )
+    # (c) the composite is empty there.
+    composite = mask_to_numpy_binary(canvas.get_mask())
+    assert composite[20, 30] == 0, (
+        f"the composite must be empty in the erased region ({tool})"
+    )
 
 
 @pytest.mark.gui
@@ -415,7 +593,7 @@ def test_planes_snapshot_round_trips_through_set_planes(qtbot) -> None:
         )
     np.testing.assert_array_equal(
         mask_to_numpy_binary(canvas.get_mask()),
-        (manual_bin | auto_bin) & ~erase_bin,
+        manual_bin | (auto_bin & ~erase_bin),
     )
 
 
