@@ -631,7 +631,7 @@ class EditorCanvas(QGraphicsView):
         no longer clobbers the canvas: manual strokes and the erase ledger
         SURVIVE (a re-detect replaces the auto plane only; RESEARCH §2.4 /
         UI-SPEC A10 "Your hand-painted strokes are kept"). The displayed
-        composite is recomposed as ``(manual | auto) & ~erase``.
+        composite is recomposed as ``manual | (auto & ~erase)``.
 
         Phase 1 behavior note: ``set_mask`` stays signal-silent (detection is
         a non-undoable baseline — Pitfall 13-1) and still shows the
@@ -717,10 +717,12 @@ class EditorCanvas(QGraphicsView):
     def _invalidate_plane_bin_cache(self, plane: str | None = None) -> None:
         """Drop the cached per-plane binaries (quick-260907-sni, F5/S2).
 
-        ``plane`` ("manual"/"erase") drops just that entry — the in-stroke
-        paint paths mutate ONE plane, and the stroke-commit recompose must
+        ``plane`` ("manual"/"erase") drops just that entry — in-stroke
+        PAINT paths mutate ONE plane, and the stroke-commit recompose must
         still serve the untouched plane from cache (one-plane conversion per
-        stroke commit instead of both). ``None`` drops BOTH — mandatory at
+        stroke commit instead of both). ERASE strokes mutate BOTH planes
+        (quick-261001-gz8: ledger mark + destructive manual clear), so they
+        pass ``None`` to drop BOTH keys. ``None`` is otherwise mandatory at
         every plane REPLACEMENT site (``set_image``'s fresh-plane re-seed on
         every page display, ``clear``'s plane nulling,
         ``_set_image_from_numpy``'s dims-change re-seed, ``set_planes``,
@@ -737,12 +739,17 @@ class EditorCanvas(QGraphicsView):
     def recompose_mask(self) -> None:
         """Rebuild the composite ``_mask`` from the three planes (plan 08-02).
 
-        ``composite = (manual_bin | auto_bin) & ~erase_bin`` — rendered via
+        ``composite = manual_bin | (auto_bin & ~erase_bin)`` — rendered via
         :func:`numpy_binary_to_mask_qimage` (the tinted rgba(255,0,0,0.63)
         overlay, ``.copy()``-detached) and refreshed through the
         :meth:`update_mask_display` path. Signal-SILENT (Pitfall 13-1 —
         detection/re-dilate/restore recompositions are non-undoable and must
         not re-push onto the history stack).
+
+        quick-261001-gz8: the erase ledger gates ONLY the auto plane (D-01
+        — the manual plane is unconditional); erase strokes destructively
+        clear the manual plane at their entry points, so the eraser still
+        removes hand strokes.
 
         quick-260907-sni (F5/S2): ``manual_bin``/``erase_bin`` come from the
         per-plane cache when valid — a stroke-commit recompose converts only
@@ -777,7 +784,7 @@ class EditorCanvas(QGraphicsView):
             if self._auto_bin is not None
             else np.zeros((h, w), dtype=np.uint8)
         )
-        composite = (manual_bin | auto_bin) & ~erase_bin
+        composite = manual_bin | (auto_bin & ~erase_bin)
         self._mask = numpy_binary_to_mask_qimage(composite)
         self.update_mask_display()
 
@@ -979,7 +986,7 @@ class EditorCanvas(QGraphicsView):
         ``.copy()``-detaches every value from the history's internal copy so
         subsequent strokes cannot mutate the entry) and recomposed — the
         displayed composite becomes exactly the snapshot's
-        ``(manual | auto) & ~erase``. NO ``mask_modified`` emission — undo
+        ``manual | (auto & ~erase)``. NO ``mask_modified`` emission — undo
         must NOT re-push onto the stack (``test_undo_does_not_repush`` /
         ``test_undo_does_not_repush_planes`` are the regression guards;
         UI-SPEC surface 8 prohibition).
@@ -1915,17 +1922,36 @@ class EditorCanvas(QGraphicsView):
         always paints with normal composition (eraser=False) — the ledger
         MARKS erased pixels in red; only the display composite
         ``self._mask`` keeps the CompositionMode_Clear eraser semantics.
+
+        quick-261001-gz8: the ledger gates ONLY the auto plane (D-01 — the
+        manual plane is unconditional in the composite), so erase strokes
+        ALSO destructively clear the manual plane at the call sites
+        (``_dual_write_stroke`` / the RECT and LASSO branches of
+        ``_end_paint``) — otherwise the eraser could no longer remove hand
+        strokes.
         """
         return self._mask_erase if eraser else self._mask_manual
 
     def _dual_write_stroke(self, p1: QPointF, p2: QPointF, eraser: bool) -> None:
-        """Write a brush segment onto the active plane (eraser=False paint)."""
+        """Write a brush segment onto the active plane (eraser=False paint).
+
+        quick-261001-gz8: an erase stroke DUAL-WRITES — the ledger mark
+        above PLUS a destructive CompositionMode_Clear clear on the manual
+        plane (the ledger gates only auto, so this is what removes hand
+        strokes). Both per-plane cache keys drop (manual changed too)."""
         plane = self._active_stroke_plane(eraser)
         if plane is not None and not plane.isNull():
             paint_mask_stroke(plane, p1, p2, self.brush_size, False)
+            if eraser and self._mask_manual is not None and not self._mask_manual.isNull():
+                paint_mask_stroke(self._mask_manual, p1, p2, self.brush_size, True)
             # quick-260907-sni: MUTATION site — per-plane invalidation, so
             # the stroke-commit recompose converts only the mutated plane.
-            self._invalidate_plane_bin_cache("erase" if eraser else "manual")
+            # quick-261001-gz8: erase mutates BOTH planes (ledger mark +
+            # destructive manual clear) -> drop BOTH keys.
+            if eraser:
+                self._invalidate_plane_bin_cache()
+            else:
+                self._invalidate_plane_bin_cache("manual")
 
     def _begin_paint(self, event) -> None:
         """Start a stroke/rect/lasso on left-press (UI-SPEC surface 6)."""
@@ -2197,9 +2223,15 @@ class EditorCanvas(QGraphicsView):
             plane = self._active_stroke_plane(eraser)
             if plane is not None and not plane.isNull():
                 paint_mask_rect(plane, self._start_pt, curr, False)
-                self._invalidate_plane_bin_cache(
-                    "erase" if eraser else "manual"
-                )
+                # quick-261001-gz8: erase dual-writes — the ledger mark above
+                # PLUS a destructive clear on the manual plane; BOTH cache
+                # keys drop (manual changed too).
+                if eraser:
+                    if self._mask_manual is not None and not self._mask_manual.isNull():
+                        paint_mask_rect(self._mask_manual, self._start_pt, curr, True)
+                    self._invalidate_plane_bin_cache()
+                else:
+                    self._invalidate_plane_bin_cache("manual")
             self.update_mask_display()
         elif self.current_tool == ToolMode.LASSO:
             self._lasso_path.closeSubpath()
@@ -2207,15 +2239,21 @@ class EditorCanvas(QGraphicsView):
             plane = self._active_stroke_plane(eraser)
             if plane is not None and not plane.isNull():
                 paint_mask_lasso(plane, self._lasso_path, False)
-                self._invalidate_plane_bin_cache(
-                    "erase" if eraser else "manual"
-                )
+                # quick-261001-gz8: erase dual-writes — the ledger mark above
+                # PLUS a destructive clear on the manual plane; BOTH cache
+                # keys drop (manual changed too).
+                if eraser:
+                    if self._mask_manual is not None and not self._mask_manual.isNull():
+                        paint_mask_lasso(self._mask_manual, self._lasso_path, True)
+                    self._invalidate_plane_bin_cache()
+                else:
+                    self._invalidate_plane_bin_cache("manual")
             self.update_mask_display()
         self._is_painting = False
         self.preview_item.setPath(QPainterPath())  # clear the dashed preview
         # Recompose from the planes BEFORE the single stroke-commit emission
         # (plan 08-02) — the display composite becomes exactly
-        # (manual | auto) & ~erase; the live-painted composite above was only
+        # manual | (auto & ~erase); the live-painted composite above was only
         # mid-stroke feedback. One emission per stroke is preserved.
         self.recompose_mask()
         # Single emission per completed stroke — the plan-06 history hook.

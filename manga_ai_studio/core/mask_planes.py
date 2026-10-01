@@ -7,8 +7,10 @@ and an erase-ledger QImage — so that:
 - hand strokes always inpaint (D-01 — the manual plane is unconditional),
 - detected content is discardable/re-dilatable without touching strokes
   (D-02/D-07/D-08 — only the auto plane is derived/replaced),
-- an eraser's effect survives recomposition (the ledger is subtracted from
-  every composite: ``composite = (manual | auto) & ~erase``).
+- an eraser's effect survives recomposition (quick-261001-gz8: the ledger
+  gates ONLY the auto plane — ``composite = manual | (auto & ~erase)`` —
+  and erase strokes additionally destructively clear the manual plane at
+  their entry points, so the eraser still removes hand strokes).
 
 This module holds the numpy-only pack/unpack primitives plus the
 ``MaskPlanesSnapshot`` value type shared by the canvas, the MainWindow mask
@@ -89,8 +91,10 @@ class MaskPlanesSnapshot:
             array of ``ceil(h*w/8)`` bytes (alpha>0 == painted — lossless
             for the binary plane; ~HW/8 bytes vs 4HW ARGB32).
         erase_packed: the erase-ledger plane, packed the same way (RED marks
-            — erased pixels, never CompositionMode_Clear; the ledger
-            SUBTRACTS on recompose).
+            — erased pixels, never CompositionMode_Clear on the ledger
+            itself; the ledger gates ONLY the auto plane on recompose —
+            quick-261001-gz8 — while the erase stroke's destructive manual
+            clear is carried by manual_packed).
         auto_packed: the derived auto binary, ``pack_binary``-packed (1-D
             uint8), or ``None`` when the page has no auto content.
         dims: the ``(h, w)`` page dims the packed blobs were built from —
