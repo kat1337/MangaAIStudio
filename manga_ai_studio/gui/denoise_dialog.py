@@ -6,20 +6,30 @@ the caller's detached pre-dialog image as the preview base. The full-res
 compute happens ONLY in the caller's ``transform_fn`` on Apply.
 
 Divergence from Curves (quick-260929-ur9 D-2): fastNlMeans is seconds-scale
-at full page size, so the preview is a **1:1 loupe** — a fixed 480x360 pane
-showing a NATIVE-resolution crop (crop = pane size in page pixels,
-letterboxed when the pane exceeds the page), initialized to the page
-center. The user drags the image to pan: origin moves opposite the drag
-delta, clamped to the page bounds, and every settled position restarts the
-SAME single-shot ~300 ms debounce ``QTimer`` (renders happen only on
-settle — never mid-drag). Each render runs ASYNC on the pooled
+at full page size, so the preview is a **1:1 loupe** — a pane (S/M/L size
+presets, S 480x360 default) showing a NATIVE-resolution crop (crop = pane
+size in page pixels, letterboxed when the pane exceeds the page),
+initialized to the page center. The user drags the image to pan: origin
+moves opposite the drag delta, clamped to the page bounds, and every
+settled position restarts the SAME single-shot ~300 ms debounce ``QTimer``
+(renders happen only on settle — never mid-drag). An orientation minimap
+above the pane (quick-261005-jg0 D-1) shows a STATIC whole-page downscale
+with a rect marking the loupe region; click/drag on it recenters the loupe
+through the identical clamp + debounce + async path. Zoom-out levels
+100%/50%/25% (D-2) enlarge the region to pane/zoom — MORE page pixels per
+render — with a warning banner visible iff zoom < 100%; delivered frames
+stay pane-sized DISPLAY frames: at zoom < 100% the denoised crop is
+downscaled GUI-side by INTER_AREA, and at 1.0 the resize is skipped so the
+shipped 1:1 path is byte-identical.
+
+Each render runs ASYNC on the pooled
 ``gui/worker_thread.Worker`` (module-level ``_denoise_crop`` — numpy/PIL
 only, the worker-body law) with latest-wins coalescing: a generation
 counter is bumped per kick on the GUI thread and only the newest
 generation's result is delivered; finishing the dialog bumps the
 generation too (the M-1 orphan-render pin extended to async), so nothing
 stale ever lands after close. ``_deliver_loupe_frame`` letterboxes the
-denoised crop into a (360, 480, 3) uint8 canvas padded (35, 35, 40) — the
+denoised crop into a pane-sized uint8 canvas padded (35, 35, 40) — the
 dialog chrome — and hands ONE frame to both consumers: the pane pixmap and
 the ``preview_callback`` (GUI thread only).
 
@@ -31,6 +41,7 @@ positional contract the caller splats into ``denoise_page``.
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 from PySide6.QtCore import QPoint, QRectF, Qt, QThreadPool, QTimer
 from PySide6.QtGui import (
@@ -42,6 +53,7 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFormLayout,
     QHBoxLayout,
@@ -75,13 +87,30 @@ QPushButton {
 }
 QPushButton:hover { background: #34343c; }
 QPushButton:default { border: 1px solid #00d4ff; }
+QLabel#zoom_banner { color: #00d4ff; }
 """
 
 # The 1:1 loupe pane (quick-260929-ur9 D-2): fixed size, deterministic in
-# headless tests — no layout dependence.
+# headless tests — no layout dependence. quick-261005-jg0 D-3: the S preset
+# is the default; M/L are selectable via _pane_size_combo.
 _LOUPE_PANE_W = 480
 _LOUPE_PANE_H = 360
 _PREVIEW_DEBOUNCE_MS = 300
+
+# Zoom-out levels (quick-261005-jg0 D-2): region = pane/zoom — zooming out
+# renders MORE page pixels, displayed downscaled to the pane.
+_ZOOM_LEVELS: tuple[tuple[str, float], ...] = (
+    ("100%", 1.0),
+    ("50%", 0.5),
+    ("25%", 0.25),
+)
+
+# Pane-size presets (quick-261005-jg0 D-3): S is the shipped default.
+_PANE_PRESETS: dict[str, tuple[int, int]] = {
+    "S": (480, 360),
+    "M": (720, 540),
+    "L": (960, 720),
+}
 
 # The orientation minimap (quick-261005-jg0 D-1): whole-page thumbnail fit
 # within these bounds — aspect-preserving, never upscaled.
@@ -106,7 +135,6 @@ class _LoupePane(QLabel):
     def __init__(self, on_pan, parent=None) -> None:
         super().__init__(parent)
         self._on_pan = on_pan
-        self.setFixedSize(_LOUPE_PANE_W, _LOUPE_PANE_H)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._press_pos: QPoint | None = None
@@ -295,6 +323,12 @@ class DenoiseDialog(QDialog):
         # only the newest generation's result is ever delivered.
         self._preview_gen = 0
         self._live_workers: set = set()
+        # Zoom + pane-preset state (quick-261005-jg0 D-2/D-3): the region
+        # dims come from THESE instance attrs — the module constants stay
+        # as the S defaults (the six former constant-read sites read the
+        # attrs now).
+        self._zoom: float = 1.0
+        self._loupe_pane_w, self._loupe_pane_h = _LOUPE_PANE_W, _LOUPE_PANE_H
         # The orientation minimap (quick-261005-jg0 D-1): built BEFORE the
         # layout so a held page can seed it — the thumbnail is a STATIC
         # downscale of the unedited base; only the rect ever moves. With no
@@ -306,7 +340,7 @@ class DenoiseDialog(QDialog):
         # _pan_by clamps it; starts centered (or (0, 0) without a page).
         if page_image is not None:
             ph, pw = page_image.shape[:2]
-            cw, ch = _LOUPE_PANE_W, _LOUPE_PANE_H
+            cw, ch = self._loupe_pane_w, self._loupe_pane_h
             ox = max(0, (pw - cw) // 2) if pw > cw else 0
             oy = max(0, (ph - ch) // 2) if ph > ch else 0
             self._loupe_origin = (ox, oy)
@@ -342,7 +376,32 @@ class DenoiseDialog(QDialog):
         # The minimap sits in its own row ABOVE the pane.
         root.addWidget(self.minimap, 0, Qt.AlignmentFlag.AlignHCenter)
         self.loupe_pane = _LoupePane(self._on_pan_message, self)
+        self._apply_pane_size()  # fixed-size from the S preset (re-applied by M/L)
         root.addWidget(self.loupe_pane, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        # ---- the zoom + pane-size controls row (quick-261005-jg0 D-2/D-3) -
+        self._zoom_banner = QLabel(
+            "Zoomed out — larger renders may be slower", self
+        )
+        self._zoom_banner.setObjectName("zoom_banner")
+        self._zoom_banner.setVisible(False)  # visible IFF zoom < 100%
+        root.addWidget(self._zoom_banner)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Zoom:", self))
+        self._zoom_combo = QComboBox(self)
+        for label, _z in _ZOOM_LEVELS:
+            self._zoom_combo.addItem(label)
+        self._zoom_combo.setCurrentIndex(0)  # 100% — BEFORE any wiring
+        controls.addWidget(self._zoom_combo)
+        controls.addStretch(1)
+        controls.addWidget(QLabel("Pane size:", self))
+        self._pane_size_combo = QComboBox(self)
+        for label in _PANE_PRESETS:
+            self._pane_size_combo.addItem(label)
+        self._pane_size_combo.setCurrentText("S")  # the S default — BEFORE wiring
+        controls.addWidget(self._pane_size_combo)
+        root.addLayout(controls)
 
         # ---- the four fastNlMeans rows (D-4) -----------------------------
         form = QFormLayout()
@@ -386,6 +445,8 @@ class DenoiseDialog(QDialog):
         form.addRow("Search window:", self.search_window_spin)
         root.addLayout(form)
 
+        # The zoom-aware default text (rewritten by the zoom/preset
+        # handlers via _note_text_for_zoom).
         self.preview_note = QLabel("Preview 1:1 — drag to pan", self)
         self.preview_note.setObjectName("helper_label")
         root.addWidget(self.preview_note)
@@ -414,6 +475,12 @@ class DenoiseDialog(QDialog):
             self.search_window_spin,
         ):
             spin.valueChanged.connect(self._on_parameter_changed)
+        # Zoom + pane-size combos (quick-261005-jg0): populated and set
+        # BEFORE wiring, so the initial render fires exactly once at S/100%.
+        self._zoom_combo.currentIndexChanged.connect(self._on_zoom_changed)
+        self._pane_size_combo.currentTextChanged.connect(
+            self._on_pane_size_changed
+        )
 
         # Result carrier (read by the MainWindow after exec() == Accepted).
         # Initialized to the boot defaults so a never-touched Apply is legal.
@@ -425,6 +492,8 @@ class DenoiseDialog(QDialog):
         )
 
         # The initial preview frame (debounced like every other render).
+        # (The zoom/pane combos are unwired until after this point — the
+        # construction-time _on_parameter_changed fires exactly once.)
         self._on_parameter_changed()
 
     # ------------------------------------------------------------- loupe ui
@@ -447,8 +516,7 @@ class DenoiseDialog(QDialog):
         if self._preview_base is None:
             return
         ph, pw = self._preview_base.shape[:2]
-        cw = min(_LOUPE_PANE_W, pw)
-        ch = min(_LOUPE_PANE_H, ph)
+        cw, ch = self._current_crop_dims()
         max_x = max(0, pw - cw)
         max_y = max(0, ph - ch)
         nx = min(max(px - cw // 2, 0), max_x)
@@ -467,16 +535,27 @@ class DenoiseDialog(QDialog):
         if self.minimap._page_pixmap is not None:
             self.minimap.set_region(*self._crop_region())
 
+    # ------------------------------------------------------- region math
+    def _current_crop_dims(self) -> tuple[int, int]:
+        """The PRE-CLAMP crop dims (quick-261005-jg0 D-2/D-3):
+        ``(pane_w / zoom, pane_h / zoom)`` — zooming out renders MORE page
+        pixels. ``_crop_region``/``_pan_by`` clamp these to the page."""
+        cw = int(round(self._loupe_pane_w / self._zoom))
+        ch = int(round(self._loupe_pane_h / self._zoom))
+        return (cw, ch)
+
     def _crop_region(self) -> tuple[int, int, int, int]:
         """The visible crop window (x, y, cw, ch) in page pixels: the crop
-        is min(pane, page) per axis (1:1 — never scaled), and the origin is
-        clamped to [0, page − crop] (also degenerates to (0, 0) when the
-        pane fully covers the page)."""
+        is min(pane/zoom, page) per axis (1:1 page pixels at 100%, a LARGER
+        window when zoomed out), and the origin is clamped to
+        [0, page − crop] (also degenerates to (0, 0) when the crop fully
+        covers the page)."""
         if self._preview_base is None:
             return (0, 0, 0, 0)
         ph, pw = self._preview_base.shape[:2]
-        cw = min(_LOUPE_PANE_W, pw)
-        ch = min(_LOUPE_PANE_H, ph)
+        cw, ch = self._current_crop_dims()
+        cw = min(cw, pw)
+        ch = min(ch, ph)
         max_x = max(0, pw - cw)
         max_y = max(0, ph - ch)
         ox = min(max(0, self._loupe_origin[0]), max_x)
@@ -490,8 +569,9 @@ class DenoiseDialog(QDialog):
         if self._preview_base is None:
             return
         ph, pw = self._preview_base.shape[:2]
-        cw = min(_LOUPE_PANE_W, pw)
-        ch = min(_LOUPE_PANE_H, ph)
+        cw, ch = self._current_crop_dims()
+        cw = min(cw, pw)
+        ch = min(ch, ph)
         max_x = max(0, pw - cw)
         max_y = max(0, ph - ch)
         nx = min(max(self._loupe_origin[0] - dx, 0), max_x)
@@ -500,6 +580,94 @@ class DenoiseDialog(QDialog):
             return  # the pan hit an edge and did not move: no re-render
         self._loupe_origin = (nx, ny)
         self._on_parameter_changed()
+
+    def _recenter_origin(
+        self,
+        new_cw: int,
+        new_ch: int,
+        center: tuple[float, float] | None = None,
+    ) -> None:
+        """Keep the region CENTER under new crop dims (a zoom or pane-preset
+        change), clamped to [0, page − crop] per axis. ``center`` defaults
+        to the current region's center; the zoom/preset handlers pass the
+        PRE-change center captured before mutating the dims state. No-op
+        without a page (dims still apply; the region degenerates to
+        min(crop, page) as today)."""
+        if self._preview_base is None:
+            return
+        if center is None:
+            center = self._region_center()
+        ph, pw = self._preview_base.shape[:2]
+        cw = min(new_cw, pw)
+        ch = min(new_ch, ph)
+        max_x = max(0, pw - cw)
+        max_y = max(0, ph - ch)
+        self._loupe_origin = (
+            min(max(int(center[0] - cw / 2), 0), max_x),
+            min(max(int(center[1] - ch / 2), 0), max_y),
+        )
+
+    def _region_center(self) -> tuple[float, float]:
+        """The current region's center in page pixels (post-clamp dims)."""
+        x, y, cw, ch = self._crop_region()
+        return (x + cw / 2.0, y + ch / 2.0)
+
+    # --------------------------------------------------- zoom/preset ui
+    def _apply_pane_size(self) -> None:
+        """Re-apply the fixed pane size from the instance dims (the ctor
+        boot AND every preset change — the former constant-read site)."""
+        self.loupe_pane.setFixedSize(self._loupe_pane_w, self._loupe_pane_h)
+
+    def _note_text_for_zoom(self) -> str:
+        """The zoom-aware helper note: ``Preview 1:1 — drag to pan`` at
+        100% (the SHIPPED copy, byte-identical), ``Preview 50% — drag to
+        pan`` / ``Preview 25% — drag to pan`` otherwise (label from
+        ``_ZOOM_LEVELS``)."""
+        if self._zoom >= 1.0:
+            return "Preview 1:1 — drag to pan"
+        label = "100%"
+        for text, z in _ZOOM_LEVELS:
+            if z == self._zoom:
+                label = text
+                break
+        return f"Preview {label} — drag to pan"
+
+    def _on_zoom_changed(self, index: int) -> None:
+        """A zoom combo change (quick-261005-jg0 D-2): set the zoom, flip
+        the banner visibility (visible IFF zoom < 100%), re-clamp the
+        origin same-center at the new dims, update the note, and restart
+        the SAME debounce — zoom changes render once on settle."""
+        center = self._region_center()  # the PRE-change region center
+        self._zoom = _ZOOM_LEVELS[index][1]
+        self._zoom_banner.setVisible(self._zoom < 1.0)
+        cw, ch = self._current_crop_dims()
+        self._recenter_origin(cw, ch, center)
+        self.preview_note.setText(self._note_text_for_zoom())
+        self._on_parameter_changed()
+
+    def _on_pane_size_changed(self, text: str) -> None:
+        """A pane-preset combo change (quick-261005-jg0 D-3): set the
+        instance dims, re-apply the pane fixed size, re-clamp the origin
+        same-center at the new dims, update the note, and restart the SAME
+        debounce. The dims apply even without a page (the pane resizes; the
+        region degenerates to min(preset, page))."""
+        if text not in _PANE_PRESETS or text == self._current_pane_preset():
+            return
+        center = self._region_center()  # the PRE-change region center
+        self._loupe_pane_w, self._loupe_pane_h = _PANE_PRESETS[text]
+        self._apply_pane_size()
+        cw, ch = self._current_crop_dims()
+        self._recenter_origin(cw, ch, center)
+        self.preview_note.setText(self._note_text_for_zoom())
+        self._on_parameter_changed()
+
+    def _current_pane_preset(self) -> str:
+        """The pane preset whose dims the instance currently carries (the
+        same-set change guard)."""
+        for label, (w, h) in _PANE_PRESETS.items():
+            if (self._loupe_pane_w, self._loupe_pane_h) == (w, h):
+                return label
+        return ""
 
     # ------------------------------------------------------------- preview
     def _on_parameter_changed(self) -> None:
@@ -558,21 +726,34 @@ class DenoiseDialog(QDialog):
     def _deliver_loupe_frame(self, frame: np.ndarray, gen: int) -> None:
         """The ONE delivery site (GUI thread — WorkerSignals lives on the
         main thread, so pool-thread emissions queue here): stale
-        generations are dropped (latest-wins), the denoised crop is
-        letterboxed into the pane-size canvas, and ONE frame goes to BOTH
-        consumers — the pane pixmap and the ``preview_callback``."""
+        generations are dropped (latest-wins); at zoom < 100% the denoised
+        crop is downscaled HERE (GUI-side, after the gen check — the worker
+        body stays numpy/PIL-only) to the pane-sized DISPLAY frame; at
+        zoom 1.0 the resize is SKIPPED so the shipped 1:1 path is
+        byte-identical. The result is letterboxed into the pane-size canvas
+        and ONE frame goes to BOTH consumers — the pane pixmap and the
+        ``preview_callback``."""
         if gen != self._preview_gen or self.preview_callback is None:
             return
+        if self._zoom < 1.0:
+            fh, fw = frame.shape[:2]
+            frame = cv2.resize(
+                frame,
+                (max(1, round(fw * self._zoom)), max(1, round(fh * self._zoom))),
+                interpolation=cv2.INTER_AREA,
+            )
         canvas = np.full(
-            (_LOUPE_PANE_H, _LOUPE_PANE_W, 3), _PAD_RGB, dtype=np.uint8
+            (self._loupe_pane_h, self._loupe_pane_w, 3), _PAD_RGB, dtype=np.uint8
         )
         fh, fw = frame.shape[:2]
-        if fh < _LOUPE_PANE_H or fw < _LOUPE_PANE_W:
-            oy = (_LOUPE_PANE_H - fh) // 2
-            ox = (_LOUPE_PANE_W - fw) // 2
+        if fh < self._loupe_pane_h or fw < self._loupe_pane_w:
+            oy = (self._loupe_pane_h - fh) // 2
+            ox = (self._loupe_pane_w - fw) // 2
             canvas[oy : oy + fh, ox : ox + fw] = frame
         else:
-            canvas = np.ascontiguousarray(frame[:_LOUPE_PANE_H, :_LOUPE_PANE_W])
+            canvas = np.ascontiguousarray(
+                frame[: self._loupe_pane_h, : self._loupe_pane_w]
+            )
         self.loupe_pane.set_frame(canvas)
         self.preview_callback(canvas)
 

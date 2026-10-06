@@ -16,6 +16,16 @@ Three layers, mirroring the Curves-dialog suite's shape:
   debounce with latest-wins delivery (exactly ONE frame — the newest
   generation's — ever arrives, including nothing after dialog close), and
   the GUI thread never blocks (probe-timer pin).
+- The interactive minimap locator (quick-261005-jg0 D-1): a static
+  whole-page thumbnail whose region rect tracks `_crop_region()` under
+  every mover; click/drag on it recenters the loupe through the SAME
+  clamp + debounce + async path as pane dragging.
+- The zoom-out levels + pane-size presets (quick-261005-jg0 D-2/D-3):
+  region = (pane_w/zoom, pane_h/zoom) clamped — zooming out RENDERS MORE
+  page pixels; delivered frames stay pane-sized DISPLAY frames (the crop
+  is downscaled GUI-side at zoom < 100%, the resize skipped at 1.0 so the
+  shipped 1:1 path is byte-identical); a warning banner is visible iff
+  zoom < 100%; S/M/L presets recompute the crop same-center clamped.
 - The Edit-section button contract (7th button, default-action identity,
   trigger parity) lives in ``test_gui_edit_section.py``.
 - The ``MainWindow._on_denoise`` handler tests live in
@@ -26,6 +36,7 @@ from __future__ import annotations
 
 import time
 
+import cv2
 import numpy as np
 import pytest
 
@@ -350,9 +361,12 @@ def test_denoise_loupe_letterboxes_when_pane_exceeds_page(qtbot, fake_denoise) -
 
 @pytest.mark.gui
 def test_denoise_preview_note_says_1to1_drag_to_pan(qtbot, fake_denoise) -> None:
-    """The helper note pins the new behavior (\"Preview 1:1 — drag to pan\"):
-    no more 'reduced resolution' copy; the debounce stays 300 ms; the pane
-    is fixed 480x360 from birth; the downscale machinery is gone."""
+    """The helper note is now ZOOM-AWARE (quick-261005-jg0): the default
+    100% copy still pins \"1:1 — drag to pan\" (no 'reduced resolution'
+    wording, debounce stays 300 ms, S pane 480x360 from birth, the old
+    downscale machinery stays gone); switching to 50% rewrites it to the
+    zoomed-out copy; and the zoom + pane-size combo surfaces exist with
+    the exact 100/50/25 and S/M/L presets."""
     dlg = DenoiseDialog()
     qtbot.addWidget(dlg)
 
@@ -361,12 +375,32 @@ def test_denoise_preview_note_says_1to1_drag_to_pan(qtbot, fake_denoise) -> None
     assert "reduc" not in text.lower(), "the reduced-resolution copy must be gone"
     assert dlg._preview_timer.interval() == 300, "the debounce stays 300 ms"
     assert (dlg.loupe_pane.width(), dlg.loupe_pane.height()) == (480, 360), (
-        "the loupe pane is fixed 480x360 (no layout dependence)"
+        "the loupe pane boots at the S preset 480x360"
     )
     assert not hasattr(denoise_dialog, "_PREVIEW_LONG_EDGE"), (
         "the downscale long-edge constant must be deleted"
     )
     assert not hasattr(dlg, "_downscale"), "the downscale helper must be deleted"
+
+    # The zoom + pane-size surfaces (quick-261005-jg0 D-2/D-3).
+    assert dlg._zoom_combo.currentText() == "100%"
+    assert [dlg._zoom_combo.itemText(i) for i in range(dlg._zoom_combo.count())] == [
+        "100%",
+        "50%",
+        "25%",
+    ]
+    assert dlg._pane_size_combo.currentText() == "S"
+    assert [
+        dlg._pane_size_combo.itemText(i)
+        for i in range(dlg._pane_size_combo.count())
+    ] == ["S", "M", "L"]
+
+    # The note tracks the zoom: 50% rewrites it, 100% restores it.
+    dlg._zoom_combo.setCurrentIndex(1)  # 50%
+    assert "50%" in dlg.preview_note.text(), "the note says the zoomed-out level"
+    assert "1:1" not in dlg.preview_note.text()
+    dlg._zoom_combo.setCurrentIndex(0)  # back to 100%
+    assert "1:1" in dlg.preview_note.text(), "the 1:1 copy is restored at 100%"
 
 
 # ===========================================================================
@@ -645,3 +679,195 @@ def test_minimap_click_near_page_edge_clamps_center(qtbot, fake_denoise) -> None
     qtbot.waitUntil(lambda: len(frames) == 2, timeout=5000)
     crop, _params = fake_denoise.calls[-1]
     assert np.array_equal(crop, page[840:1200, 1120:1600])
+
+
+# ===========================================================================
+# quick-261005-jg0 — zoom-out levels (D-2) + pane-size presets (D-3)
+# ===========================================================================
+
+
+@pytest.mark.gui
+def test_zoom_out_renders_more_pixels_and_delivers_pane_sized_display_frame(
+    qtbot, fake_denoise
+) -> None:
+    """50% zoom on the S pane: the region becomes pane/zoom (960x720 — MORE
+    page pixels than the 480x360 1:1 crop), the worker receives the FULL
+    larger crop (.copy()-detached), and the delivered frame is STILL the
+    (360, 480, 3) DISPLAY frame — the GUI side downscales the denoised
+    crop by INTER_AREA (identity stub: frame == resize of the exact crop).
+    """
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()  # silence the construction-time initial render
+
+    dlg._zoom_combo.setCurrentIndex(1)  # 50%
+    x, y, cw, ch = dlg._crop_region()
+    assert (x, y, cw, ch) == (320, 240, 960, 720), (
+        "region = (pane_w/zoom, pane_h/zoom) same-center clamped"
+    )
+
+    qtbot.waitUntil(lambda: bool(frames), timeout=5000)
+    assert len(fake_denoise.calls) == 1, "exactly one settled render"
+    crop, _params = fake_denoise.calls[-1]
+    assert crop.shape == (720, 960, 3), (
+        f"the worker must receive the FULL {cw}x{ch} native crop"
+    )
+    assert crop.base is None, "the larger crop crosses to the worker DETACHED"
+    assert np.array_equal(crop, page[240:960, 320:1280])
+
+    frame = frames[-1]
+    assert frame.shape == (_LOUPE_PANE_H, _LOUPE_PANE_W, 3) == (360, 480, 3), (
+        "the delivered frame stays the pane-sized DISPLAY frame"
+    )
+    expected = cv2.resize(crop, (480, 360), interpolation=cv2.INTER_AREA)
+    assert np.array_equal(frame, expected), (
+        "zoom < 100% downscales the denoised crop by INTER_AREA on the GUI side"
+    )
+
+
+@pytest.mark.gui
+def test_zoom_banner_visible_iff_zoom_below_100(qtbot, fake_denoise) -> None:
+    """The warning banner is visible IFF zoom < 100%: hidden at boot
+    (defaults 100% + S pinned), shown at 50% and 25% with the approved
+    copy, auto-hidden again at 100%."""
+    dlg = DenoiseDialog()
+    qtbot.addWidget(dlg)
+    dlg.show()
+
+    assert dlg._zoom_combo.currentText() == "100%"
+    assert dlg._pane_size_combo.currentText() == "S"
+    assert dlg._zoom_banner.isHidden(), "the banner is hidden at the 100% default"
+    assert "1:1" in dlg.preview_note.text()
+
+    dlg._zoom_combo.setCurrentIndex(1)  # 50%
+    assert dlg._zoom_banner.isVisible(), "the banner shows below 100%"
+    assert "Zoomed out" in dlg._zoom_banner.text()
+    assert "50%" in dlg.preview_note.text()
+
+    dlg._zoom_combo.setCurrentIndex(2)  # 25%
+    assert dlg._zoom_banner.isVisible()
+
+    dlg._zoom_combo.setCurrentIndex(0)  # back to 100%
+    assert dlg._zoom_banner.isHidden(), "the banner auto-hides at 100%"
+    assert "1:1" in dlg.preview_note.text()
+
+
+@pytest.mark.gui
+def test_zoom_change_recenters_same_center_clamped_and_syncs_minimap(
+    qtbot, fake_denoise
+) -> None:
+    """A zoom change keeps the region CENTER and re-clamps the origin into
+    [0, page − crop] at the NEW dims; a zoom from an edge-pinned region
+    stays legal; and the minimap rect syncs from the zoom mover too (the
+    third mover for D-1's rect-sync truth)."""
+    page = _big_grain_page()
+    dlg = DenoiseDialog(page_image=page, preview_callback=lambda _f: None)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()
+
+    assert dlg._loupe_origin == (560, 420)  # center (800, 600)
+    dlg._zoom_combo.setCurrentIndex(1)  # 50% -> crop 960x720
+    dlg._preview_timer.stop()  # keep the math-only assertions hermetic
+    assert dlg._loupe_origin == (320, 240), (
+        "same center (800, 600) at the 960x720 crop"
+    )
+    assert dlg._crop_region() == (320, 240, 960, 720)
+    assert dlg.minimap._region == dlg._crop_region(), (
+        "the rect synced from the zoom mover"
+    )
+
+    # Edge-pinned center: pan hard-left at 50%, then zoom out again.
+    dlg._pan_by(10_000, 0)  # origin_x pins to 0 (edge no-op would be exact)
+    dlg._preview_timer.stop()
+    x, y, cw, ch = dlg._crop_region()
+    assert (x, y) == (0, 240), "the region is edge-pinned left"
+    dlg._zoom_combo.setCurrentIndex(2)  # 25% -> pre-clamp 1920x1440
+    dlg._preview_timer.stop()
+    x, y, cw, ch = dlg._crop_region()
+    assert (x, y, cw, ch) == (0, 0, 1600, 1200), (
+        "the clamped origin stays legal at the new dims (center kept, clamped)"
+    )
+    assert dlg.minimap._region == dlg._crop_region()
+
+
+@pytest.mark.gui
+def test_pane_size_presets_recompute_region_same_center_clamped(
+    qtbot, fake_denoise
+) -> None:
+    """The S/M/L presets resize the pane fixed-size, recompute the crop
+    SAME-CENTER clamped, and re-render (debounced — exactly one new worker
+    call per change after settle); a preset larger than the page clamps the
+    crop to min(preset, page)."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()
+
+    dlg._pane_size_combo.setCurrentIndex(1)  # M 720x540
+    assert (dlg.loupe_pane.width(), dlg.loupe_pane.height()) == (720, 540), (
+        "the preset resizes the pane fixed-size"
+    )
+    assert dlg._loupe_origin == (440, 330), (
+        "same center (800, 600) at the 720x540 crop"
+    )
+    assert dlg._crop_region() == (440, 330, 720, 540)
+    qtbot.waitUntil(lambda: len(fake_denoise.calls) == 1, timeout=5000)
+
+    dlg._pane_size_combo.setCurrentIndex(2)  # L 960x720
+    assert (dlg.loupe_pane.width(), dlg.loupe_pane.height()) == (960, 720)
+    assert dlg._loupe_origin == (320, 240), "same center at the 960x720 crop"
+    assert dlg._crop_region() == (320, 240, 960, 720)
+    qtbot.waitUntil(lambda: len(fake_denoise.calls) == 2, timeout=5000)
+    crop, _params = fake_denoise.calls[-1]
+    assert crop.shape == (720, 960, 3), "the L preset renders the larger crop"
+
+    # A preset larger than the page: the 240x320 page clamps L to (320, 240).
+    # Math-only pin (timer stopped — this leg asserts no dead preset on a
+    # page smaller than the pane, per the plan).
+    tiny = _big_grain_page(240, 320, seed=13)
+    frames2: list[np.ndarray] = []
+    dlg2 = DenoiseDialog(page_image=tiny, preview_callback=frames2.append)
+    qtbot.addWidget(dlg2)
+    dlg2._preview_timer.stop()
+    dlg2._pane_size_combo.setCurrentIndex(2)  # L
+    assert dlg2._crop_region() == (0, 0, 320, 240), (
+        "crop = min(preset, page) per axis, origin degenerates to (0, 0)"
+    )
+    assert (dlg2.loupe_pane.width(), dlg2.loupe_pane.height()) == (960, 720)
+
+
+@pytest.mark.gui
+def test_zoom_and_pane_compose_region_equals_pane_over_zoom(
+    qtbot, fake_denoise
+) -> None:
+    """Zoom and pane size COMPOSE: region == (pane_w/zoom, pane_h/zoom)
+    clamped to the page — M + 50% renders 1440x1080 (the CONTEXT benchmark
+    shape), L + 25% pre-clamps 3840x2880 and clamps to the whole
+    1200x1600 page. Math-only assertions; the debounce is stopped so no
+    render ever kicks."""
+    page = _big_grain_page()
+    dlg = DenoiseDialog(page_image=page, preview_callback=lambda _f: None)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()
+
+    dlg._pane_size_combo.setCurrentIndex(1)  # M
+    dlg._preview_timer.stop()
+    dlg._zoom_combo.setCurrentIndex(1)  # 50%
+    dlg._preview_timer.stop()
+    assert dlg._crop_region() == (80, 60, 1440, 1080), (
+        "M + 50% = 1440x1080 same-center clamped (origin (80, 60))"
+    )
+    assert dlg._loupe_origin == (80, 60)
+
+    dlg._pane_size_combo.setCurrentIndex(2)  # L
+    dlg._preview_timer.stop()
+    dlg._zoom_combo.setCurrentIndex(2)  # 25%
+    dlg._preview_timer.stop()
+    assert dlg._crop_region() == (0, 0, 1600, 1200), (
+        "pane/zoom 3840x2880 clamps to the whole 1200x1600 page"
+    )
+    assert dlg._loupe_origin == (0, 0)
+    assert len(fake_denoise.calls) == 0, "math-only: no render ever kicked"
