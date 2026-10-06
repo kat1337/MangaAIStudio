@@ -32,8 +32,15 @@ positional contract the caller splats into ``denoise_page``.
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QPoint, Qt, QThreadPool, QTimer
-from PySide6.QtGui import QFont, QImage, QPixmap
+from PySide6.QtCore import QPoint, QRectF, Qt, QThreadPool, QTimer
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
@@ -75,6 +82,11 @@ QPushButton:default { border: 1px solid #00d4ff; }
 _LOUPE_PANE_W = 480
 _LOUPE_PANE_H = 360
 _PREVIEW_DEBOUNCE_MS = 300
+
+# The orientation minimap (quick-261005-jg0 D-1): whole-page thumbnail fit
+# within these bounds — aspect-preserving, never upscaled.
+_MINIMAP_MAX_W = 200
+_MINIMAP_MAX_H = 280
 
 # The letterbox pad — the dialog chrome color (#232328).
 _PAD_RGB = (35, 35, 40)
@@ -128,6 +140,115 @@ class _LoupePane(QLabel):
         self.setPixmap(QPixmap.fromImage(img.copy()))
 
 
+class _Minimap(QLabel):
+    """The orientation minimap (quick-261005-jg0 D-1) — reports, never
+    renders (the ``_LoupePane`` split, mirrored).
+
+    Holds NO dialog state, NO timer, and never starts a render: ``set_page``
+    builds the STATIC whole-page thumbnail ONCE (a fit-scale downscale of
+    the unedited base, never upscaled); ``set_region`` stores the tuple it
+    is told and repaints; mouse press/move(while pressed)/release report
+    ``on_locate(px, py)`` in PAGE coordinates (widget pos / scale). The
+    dialog owns the origin state and the debounce. The stored scale is the
+    single source for both the rect map and the inverse click map.
+    """
+
+    def __init__(self, on_locate, parent=None) -> None:
+        super().__init__(parent)
+        self._on_locate = on_locate
+        self._page_pixmap: QPixmap | None = None
+        self._scale: float = 1.0
+        self._region: tuple[int, int, int, int] | None = None
+        self._pressed = False
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_page(self, page: np.ndarray) -> None:
+        """Build the static thumbnail ONCE from the unedited base page:
+        ``scale = min(mw/pw, mh/ph, 1.0)`` (cap 1.0 — never upscale). The
+        ``QImage(...).copy()`` is the Qt-boundary detach (pixmap owns its
+        pixels past the ndarray's lifetime)."""
+        ph, pw = page.shape[:2]
+        scale = min(
+            _MINIMAP_MAX_W / pw, _MINIMAP_MAX_H / ph, 1.0
+        )
+        tw = max(1, int(round(pw * scale)))
+        th = max(1, int(round(ph * scale)))
+        img = QImage(page.data, pw, ph, pw * 3, QImage.Format.Format_RGB888)
+        self._page_pixmap = QPixmap.fromImage(img.copy()).scaled(
+            tw,
+            th,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._scale = tw / pw
+        self.setFixedSize(tw, th)
+
+    def _rect_for(self, x: float, y: float, cw: float, ch: float) -> tuple[
+        float, float, float, float
+    ]:
+        """The region rect in thumbnail coordinates: region x scale,
+        clamped into the thumbnail bounds — pure math, directly assertable
+        headless."""
+        if self._page_pixmap is None:
+            return (0.0, 0.0, 0.0, 0.0)
+        tw, th = self._page_pixmap.width(), self._page_pixmap.height()
+        rx = min(max(x * self._scale, 0.0), float(tw))
+        ry = min(max(y * self._scale, 0.0), float(th))
+        rw = min(max(cw * self._scale, 0.0), float(tw) - rx)
+        rh = min(max(ch * self._scale, 0.0), float(th) - ry)
+        return (rx, ry, rw, rh)
+
+    def set_region(self, x: int, y: int, cw: int, ch: int) -> None:
+        """Store the region tuple (test-visible) and repaint — the ONLY
+        trigger for a repaint besides the page itself."""
+        self._region = (x, y, cw, ch)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        if self._page_pixmap is not None:
+            painter.drawPixmap(0, 0, self._page_pixmap)
+        if self._region is not None:
+            rx, ry, rw, rh = self._rect_for(*self._region)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            pen = QPen(QColor("#00d4ff"))  # the QSS accent — zero new palette colors
+            pen.setWidth(2)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(rx, ry, rw, rh))
+        painter.end()
+
+    def _page_pos(self, event) -> tuple[int, int]:
+        """Inverse map: widget pos / scale -> PAGE coordinates, clamped to
+        the page's last pixel (the widget may be smaller than the page at
+        scale 1.0 on tiny pages)."""
+        px = int(event.position().x() / self._scale)
+        py = int(event.position().y() / self._scale)
+        if self._page_pixmap is not None:
+            pw = int(round(self._page_pixmap.width() / self._scale))
+            ph = int(round(self._page_pixmap.height() / self._scale))
+            px = min(max(px, 0), pw - 1)
+            py = min(max(py, 0), ph - 1)
+        return (px, py)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._pressed = True
+        self._on_locate(*self._page_pos(event))
+
+    def mouseMoveEvent(self, event) -> None:
+        if not self._pressed:
+            return
+        self._on_locate(*self._page_pos(event))
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._pressed = False
+
+
 def _denoise_crop(
     crop: np.ndarray,
     strength: int,
@@ -174,6 +295,13 @@ class DenoiseDialog(QDialog):
         # only the newest generation's result is ever delivered.
         self._preview_gen = 0
         self._live_workers: set = set()
+        # The orientation minimap (quick-261005-jg0 D-1): built BEFORE the
+        # layout so a held page can seed it — the thumbnail is a STATIC
+        # downscale of the unedited base; only the rect ever moves. With no
+        # page it stays page-less and locate no-ops (bare-ctor lawful).
+        self.minimap = _Minimap(self._minimap_locate, self)
+        if self._preview_base is not None:
+            self.minimap.set_page(self._preview_base)
         # The loupe origin (top-left of the visible crop, page pixels).
         # _pan_by clamps it; starts centered (or (0, 0) without a page).
         if page_image is not None:
@@ -210,7 +338,9 @@ class DenoiseDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        # ---- the 1:1 loupe pane (D-2) -------------------------------------
+        # ---- the orientation minimap + the 1:1 loupe pane (D-2) -----------
+        # The minimap sits in its own row ABOVE the pane.
+        root.addWidget(self.minimap, 0, Qt.AlignmentFlag.AlignHCenter)
         self.loupe_pane = _LoupePane(self._on_pan_message, self)
         root.addWidget(self.loupe_pane, 0, Qt.AlignmentFlag.AlignHCenter)
 
@@ -307,6 +437,36 @@ class DenoiseDialog(QDialog):
         self._pan_by(int(msg[0]), int(msg[1]))
         return None
 
+    def _minimap_locate(self, px: int, py: int) -> None:
+        """The minimap's single locate channel (quick-261005-jg0 D-1): a
+        click/drag on the thumbnail CENTERS the region on the page point —
+        origin = clamp(center − crop/2) per axis (the ``_pan_by`` clamp
+        form) — then restarts the SAME debounce timer, so minimap motion
+        rides the identical clamp + debounce + async latest-wins path as
+        pane dragging. No-op without a page."""
+        if self._preview_base is None:
+            return
+        ph, pw = self._preview_base.shape[:2]
+        cw = min(_LOUPE_PANE_W, pw)
+        ch = min(_LOUPE_PANE_H, ph)
+        max_x = max(0, pw - cw)
+        max_y = max(0, ph - ch)
+        nx = min(max(px - cw // 2, 0), max_x)
+        ny = min(max(py - ch // 2, 0), max_y)
+        if (nx, ny) == self._loupe_origin:
+            return  # same origin: no state change, no re-render kick
+        self._loupe_origin = (nx, ny)
+        self._on_parameter_changed()
+
+    def _sync_minimap(self) -> None:
+        """The ONE rect-sync choke point: mirror ``_crop_region()`` into the
+        minimap. Called from ``_on_parameter_changed`` — every mover (pane
+        drag, minimap click/drag, zoom, pane preset, and the construction-
+        time initial call) funnels through there, so the rect can never
+        desync from the region math."""
+        if self.minimap._page_pixmap is not None:
+            self.minimap.set_region(*self._crop_region())
+
     def _crop_region(self) -> tuple[int, int, int, int]:
         """The visible crop window (x, y, cw, ch) in page pixels: the crop
         is min(pane, page) per axis (1:1 — never scaled), and the origin is
@@ -345,8 +505,10 @@ class DenoiseDialog(QDialog):
     def _on_parameter_changed(self) -> None:
         """Any spin change or settled pan: restart the debounce timer.
         NOTHING else — the render happens only when the user pauses
-        (RESEARCH §3)."""
+        (RESEARCH §3). The minimap rect mirrors the region here too: this
+        is the single sync choke point every mover funnels through."""
         self._preview_timer.start()
+        self._sync_minimap()
 
     def _invalidate_pending_renders(self) -> None:
         """M-1 async: finishing the dialog bumps the generation so any

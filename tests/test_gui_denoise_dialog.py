@@ -472,3 +472,176 @@ def test_denoise_dialog_finished_stops_debounce_timer(qtbot) -> None:
     assert len(frames) == 0, (
         "no preview render may fire or deliver after the dialog has finished"
     )
+
+
+# ===========================================================================
+# quick-261005-jg0 — the interactive minimap locator (D-1)
+# ===========================================================================
+
+
+@pytest.mark.gui
+def test_minimap_shows_whole_page_downscale_and_rect_tracks_region(
+    qtbot, fake_denoise
+) -> None:
+    """The minimap is a STATIC whole-page downscale (fit within 200x280,
+    aspect-preserving, never upscaled — the 1200x1600 page fits 200x150 at
+    scale 0.125) and its region rect tracks `_crop_region()` under a PANE
+    drag through the single sync choke point — the thumbnail pixmap object
+    is never rebuilt (no re-render; only the rect moves)."""
+    page = _big_grain_page()  # 1200 rows x 1600 cols
+    dlg = DenoiseDialog(page_image=page, preview_callback=lambda _f: None)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()
+
+    mm = dlg.minimap
+    assert mm is not None, "the dialog must expose the minimap widget"
+    pm = mm._page_pixmap
+    assert pm is not None, "a held page means the minimap got set_page"
+    assert (pm.width(), pm.height()) == (200, 150), (
+        "thumbnail = min(200/1600, 280/1200, 1.0) = 0.125 fit, never upscaled"
+    )
+
+    x, y, cw, ch = dlg._crop_region()
+    assert (x, y, cw, ch) == (560, 420, 480, 360)
+    rx, ry, rw, rh = mm._rect_for(x, y, cw, ch)
+    assert (rx, ry, rw, rh) == pytest.approx((70.0, 52.5, 60.0, 45.0)), (
+        "the rect is region x scale"
+    )
+    assert (
+        0.0 <= rx
+        and rx + rw <= 200.0
+        and 0.0 <= ry
+        and ry + rh <= 150.0
+    ), "the rect must sit inside the thumbnail bounds"
+
+    # The rect tracks a PANE drag (one mover) via the sync choke point, and
+    # the static thumbnail is never rebuilt.
+    pm_before = mm._page_pixmap
+    dlg._pan_by(100, 0)
+    assert mm._region == dlg._crop_region() == (460, 420, 480, 360), (
+        "the stored region must equal the new crop region after the drag"
+    )
+    assert mm._page_pixmap is pm_before, "set_page must NOT run again on pan"
+
+
+@pytest.mark.gui
+def test_minimap_click_recenters_loupe_and_fires_one_debounced_render(
+    qtbot, fake_denoise
+) -> None:
+    """A minimap click CENTERS the loupe region on the click (page coords =
+    widget pos / scale; origin = clamp(center − crop/2) per axis) and fires
+    exactly ONE debounced async render through the SAME
+    `_on_parameter_changed` path as pane dragging — nothing renders before
+    the settle."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()  # silence the construction-time initial render
+    dlg.show()
+    assert len(fake_denoise.calls) == 0
+
+    QTest.mouseClick(
+        dlg.minimap,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        QPoint(40, 75),
+    )
+
+    assert dlg._loupe_origin == (80, 420), (
+        "click at widget (40, 75) -> page (320, 600) -> center-on-click origin"
+    )
+    assert dlg._preview_timer.isActive(), "the click must arm the SAME debounce"
+    assert len(fake_denoise.calls) == 0, "debounced: no render before the settle"
+
+    qtbot.waitUntil(lambda: len(fake_denoise.calls) == 1, timeout=5000)
+    qtbot.wait(60)  # settle past any second kick
+    assert len(fake_denoise.calls) == 1, "exactly ONE debounced render"
+    crop, _params = fake_denoise.calls[-1]
+    assert crop.base is None, "the worker crop must be .copy()-detached"
+    assert np.array_equal(crop, page[420:780, 80:560]), (
+        "the render must cover the NEW centered region at native size"
+    )
+    assert len(frames) == 1
+    assert frames[0].shape == (360, 480, 3)
+
+
+@pytest.mark.gui
+def test_minimap_drag_tracks_rect_without_mid_motion_renders(
+    qtbot, fake_denoise
+) -> None:
+    """A minimap DRAG (press + two moves + release) ends with the loupe
+    centered on the LAST position, the rect synced from the minimap mover
+    itself at every step, ZERO renders mid-motion, and exactly one render
+    after the settle — the `_LoupePane` no-render-logic discipline,
+    mirrored."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()
+    dlg.show()
+    mm = dlg.minimap
+    assert len(fake_denoise.calls) == 0
+
+    QTest.mousePress(
+        mm, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(100, 60)
+    )
+    assert dlg._loupe_origin == (560, 300), "press centers on the press point"
+    assert mm._region == dlg._crop_region(), "rect synced from the minimap mover"
+    QTest.mouseMove(mm, QPoint(120, 75))
+    assert dlg._loupe_origin == (720, 420)
+    assert mm._region == dlg._crop_region()
+    QTest.mouseMove(mm, QPoint(140, 90))
+    assert dlg._loupe_origin == (880, 540), "origin ends centered on the LAST pos"
+    assert mm._region == dlg._crop_region()
+    assert len(fake_denoise.calls) == 0, "zero renders mid-motion"
+    assert dlg._preview_timer.isActive(), "the drag armed the debounce"
+
+    QTest.mouseRelease(
+        mm,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        QPoint(140, 90),
+    )
+    qtbot.waitUntil(lambda: len(frames) == 1, timeout=5000)
+    assert len(fake_denoise.calls) == 1, "exactly one settled render"
+    crop, _params = fake_denoise.calls[-1]
+    assert np.array_equal(crop, page[540:900, 880:1360]), (
+        "the render covers the LAST drag position's region"
+    )
+
+
+@pytest.mark.gui
+def test_minimap_click_near_page_edge_clamps_center(qtbot, fake_denoise) -> None:
+    """Edge clicks clamp the center-on-click origin into [0, page − crop]
+    per axis, and every clamped click still settles into exactly one
+    delivered frame (no dead clicks)."""
+    page = _big_grain_page()
+    frames: list[np.ndarray] = []
+    dlg = DenoiseDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()
+    dlg.show()
+    mm = dlg.minimap
+
+    QTest.mouseClick(
+        mm, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(2, 2)
+    )
+    assert dlg._loupe_origin == (0, 0), "page (16, 16) clamps to the top-left"
+    qtbot.waitUntil(lambda: len(frames) == 1, timeout=5000)
+    crop, _params = fake_denoise.calls[-1]
+    assert np.array_equal(crop, page[0:360, 0:480])
+
+    QTest.mouseClick(
+        mm,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        QPoint(199, 149),
+    )
+    assert dlg._loupe_origin == (1600 - 480, 1200 - 360), (
+        "bottom-right click clamps to (page − crop) per axis"
+    )
+    qtbot.waitUntil(lambda: len(frames) == 2, timeout=5000)
+    crop, _params = fake_denoise.calls[-1]
+    assert np.array_equal(crop, page[840:1200, 1120:1600])
