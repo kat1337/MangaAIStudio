@@ -147,3 +147,32 @@ curves block (no other core changes; module stays Qt-free):
 No `.planning/` files, AGENTS.md, start.bat, or ui-reviews staged in either
 commit; the broken untracked `pancleaner` symlink untouched; main_window.py
 untouched.
+
+## Amendment (same day) — pick interaction replaced after user UX report
+
+The shipped thumbnail pick surface was "almost impossible to use" (user
+report) — picking precise paper/ink spots on a ~180px whole-page thumbnail
+doesn't work. Replacement (commit 16ed9b3):
+
+- Pick White / Pick Black now open the app's STANDARD color picker — the
+  inspector seam verbatim (``QColorDialog.getColor`` with
+  ``ShowAlphaChannel | DontUseNativeDialog``): the non-native Qt dialog
+  carries the built-in screen eyedropper, which hides the picker and
+  samples any pixel on screen — the user picks off the full-size page on
+  the canvas behind the modal Curves dialog (the canvas shows the live
+  preview).
+- The accepted color converts to a luminance scalar (0.299/0.587/0.114,
+  the histogram's x-space; pure red → 76) and rides the UNCHANGED
+  injection path (refuse-to-invert, RGB-master forcing, re-pick moves the
+  point, ONE `_refresh` per pick). Cancel (invalid color) is a no-op.
+- The `_PickSurface` thumbnail class and the dead `patch_level` helper
+  are removed (a single-pixel screen sample is the canonical
+  Photoshop/GIMP dropper behavior; the median patch statistic has no
+  caller); a small "B: … W: …" helper readout replaces the markers; Auto
+  unchanged; `main_window.py` still untouched.
+- Tests: the 9 GUI tests reworked IN PLACE to a `QColorDialog.getColor`
+  monkeypatch (option pins per the inspector test pattern, the
+  luminance-conversion pin red→76, the cancel no-op, buttons disabled
+  without a page); the 2 `patch_level` core tests removed.
+- Suite: **1665 collected = 1667 − 2**; full run **1665 passed, 0
+  failed** (175.9 s).
