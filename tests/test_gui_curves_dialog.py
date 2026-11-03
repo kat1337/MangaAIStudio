@@ -14,6 +14,12 @@ Covers UI-SPEC surface 30 (D-01…D-08) against the real widgets (pytest-qt):
   stay-editable (D-05), per-channel independence (D-06), histogram computed
   ONCE at open (D-08), byte-exact composed preview vs ``image_ops.curves_page``
   (A1), verbatim UI-SPEC copy, ``_refresh`` is the single preview driver.
+- Level picks + Auto (quick-261102-ifg): the whole-page thumbnail pick
+  surface (static, full-res patch reads, clamped inverse map), Pick White /
+  Pick Black interior-master-point injection with the refuse-to-invert
+  guard and one preview fire per pick, percentile Auto from the
+  precomputed RGB histogram, bare-dialog inertness, RGB-master forcing,
+  and the Apply/Cancel result_values carry.
 """
 from __future__ import annotations
 
@@ -29,7 +35,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from manga_ai_studio.config.profile_manager import ProfileManager
 from manga_ai_studio.core.box_model import USER, PageBox
-from manga_ai_studio.core.image_ops import curves_page
+from manga_ai_studio.core.image_ops import auto_levels_points, curves_page
 from manga_ai_studio.core.mask_editor import (
     mask_to_numpy_binary,
     numpy_binary_to_mask_qimage,
@@ -863,3 +869,286 @@ def test_curves_cancel_fresh_page_no_baseline_poison(
     # lifecycle never established a compare baseline.
     window._refresh_action_states()
     assert window.action_show_original.isEnabled() is False
+
+
+# ===========================================================================
+# quick-261102-ifg — white/black point picker + Auto (thumbnail pick surface)
+# ===========================================================================
+
+
+def _pick_press_event(widget, x: float, y: float) -> QMouseEvent:
+    """A fabricated MouseButtonPress at widget-local (x, y) — the
+    ``_drag_to`` event-synthesis style, used to probe ``_page_pos`` without
+    a real click."""
+    return QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(x, y),
+        widget.mapToGlobal(QPoint(round(x), round(y))),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+
+
+def _halves_page(h: int, w: int, left: int, right: int) -> np.ndarray:
+    """A gray page (r == g == b, so luminance == value) with the left half
+    of the COLUMNS at ``left`` and the right half at ``right``."""
+    page = np.full((h, w, 3), left, dtype=np.uint8)
+    page[:, w // 2 :, :] = right
+    return page
+
+
+def _click_pick_at(surf, px: int, py: int) -> None:
+    """A real QTest click on the pick surface at the widget position mapped
+    from FULL-RES page coords (px, py) via the stored scale."""
+    QTest.mouseClick(
+        surf,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        QPoint(round(px * surf._scale), round(py * surf._scale)),
+    )
+
+
+@pytest.mark.gui
+def test_pick_surface_static_thumbnail_and_inverse_map(qtbot) -> None:
+    """The pick surface thumbnail: a 1200x1600 page fits exactly 180x240
+    (scale 0.15, the no-upscale fit), the pixmap object is
+    identity-stable across ``_refresh`` passes (the thumbnail is built
+    ONCE — static content, the _Minimap discipline), and the clamped
+    inverse map is exact at a fabricated press and clamps to the page's
+    last pixel / origin beyond the widget edges."""
+    page = np.full((1600, 1200, 3), 200, dtype=np.uint8)  # H=1600, W=1200
+    dlg = _make_dialog(qtbot, img=page)
+    surf = dlg.pick_surface
+    assert (surf.width(), surf.height()) == (180, 240)
+    assert surf._scale < 1.0  # the no-upscale path
+    assert surf._scale == pytest.approx(0.15)
+    pm = surf._page_pixmap
+    assert pm is not None
+    dlg._refresh()
+    dlg._refresh()
+    assert surf._page_pixmap is pm, "the thumbnail must be built ONCE"
+    # Exact inverse at a fabricated press: widget (90, 120) -> page (600, 800).
+    assert surf._page_pos(_pick_press_event(surf, 90, 120)) == (600, 800)
+    # Clamped at the widget edges: beyond the last pixel / above the origin.
+    assert surf._page_pos(_pick_press_event(surf, 5000, 5000)) == (1199, 1599)
+    assert surf._page_pos(_pick_press_event(surf, -50, -50)) == (0, 0)
+
+
+@pytest.mark.gui
+def test_pick_black_then_white_injects_interior_master_points_and_fires_preview_once_per_pick(
+    qtbot,
+) -> None:
+    """The leveling interaction: arm Pick Black, click the dark half ->
+    master [(0,0),(30,0),(255,255)]; arm Pick White, click the bright half
+    -> [(0,0),(30,0),(220,255),(255,255)] with endpoints intact — exactly
+    ONE preview fire per pick, and the black/white ROW spins still read
+    0/255 (the semantic trap: the rows are endpoint OUTPUTS, untouched by
+    picks)."""
+    page = _halves_page(200, 200, 30, 220)
+    calls: list = []
+    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    baseline = len(calls)  # the constructor's initial refresh
+
+    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    assert dlg._pick_mode == "black"
+    _click_pick_at(dlg.pick_surface, 50, 100)
+    assert dlg._channel_points["RGB"] == [(0, 0), (30, 0), (255, 255)]
+    assert len(calls) == baseline + 1
+
+    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    assert dlg._pick_mode == "white"
+    _click_pick_at(dlg.pick_surface, 150, 100)
+    assert dlg._channel_points["RGB"] == [(0, 0), (30, 0), (220, 255), (255, 255)]
+    assert len(calls) == baseline + 2  # exactly one fire per pick
+    assert dlg.curve_widget._points[0] == (0, 0)
+    assert dlg.curve_widget._points[-1] == (255, 255)
+    # The rows are endpoint outputs — picks never touch them.
+    assert dlg.black_spin.value() == 0
+    assert dlg.white_spin.value() == 255
+
+
+@pytest.mark.gui
+def test_pick_reads_full_res_patch_not_thumbnail_pixels(qtbot) -> None:
+    """The patch statistic is read from the FULL-RESOLUTION page, never
+    from the downscaled thumbnail's interpolated pixels: a 1000x1000 page
+    at 200 carrying a 20x20 block of exactly 100 at the center yields the
+    picked value 100 (the SmoothTransformation thumbnail would interpolate
+    the block into mixed values — the fidelity rule pinned)."""
+    page = np.full((1000, 1000, 3), 200, dtype=np.uint8)
+    page[490:510, 490:510, :] = 100
+    dlg = _make_dialog(qtbot, img=page)
+    assert dlg.pick_surface._scale < 1.0  # precondition: really downscaled
+    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg.pick_surface, 500, 500)
+    assert dlg._picked_white_x == 100
+    assert (100, 255) in dlg._channel_points["RGB"]
+
+
+@pytest.mark.gui
+def test_inverting_pick_refused(qtbot) -> None:
+    """The refuse-to-invert guard (the darktable precedent — _refresh's
+    endpoint clamp does NOT cover interior points, so this guard is
+    load-bearing): a white pick whose patch value <= the picked black x is
+    REFUSED — no injection, no preview fire, ``_picked_white_x`` stays
+    None; symmetrically a black pick at >= the picked white x."""
+    page = _halves_page(200, 200, 100, 220)
+    calls: list = []
+    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    baseline = len(calls)
+
+    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg.pick_surface, 50, 100)
+    assert dlg._channel_points["RGB"] == [(0, 0), (100, 0), (255, 255)]
+    fired = len(calls)
+    assert fired == baseline + 1
+
+    # A white pick on the SAME dark region (100 <= black 100): refused.
+    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg.pick_surface, 50, 100)
+    assert dlg._channel_points["RGB"] == [(0, 0), (100, 0), (255, 255)]
+    assert dlg._picked_white_x is None
+    assert len(calls) == fired  # no preview fire — the guard returned early
+
+    # Symmetric: white first at 220, then a black pick at >= 220 refused.
+    dlg2 = _make_dialog(qtbot, img=page.copy())
+    QTest.mouseClick(dlg2.pick_white_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg2.pick_surface, 150, 100)
+    assert dlg2._channel_points["RGB"] == [(0, 0), (220, 255), (255, 255)]
+    QTest.mouseClick(dlg2.pick_black_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg2.pick_surface, 150, 100)
+    assert dlg2._channel_points["RGB"] == [(0, 0), (220, 255), (255, 255)]
+    assert dlg2._picked_black_x is None
+
+
+@pytest.mark.gui
+def test_repick_updates_same_interior_point_last_wins(qtbot) -> None:
+    """A re-pick MOVES the pick point: black at a 30-region then at a
+    60-region leaves ONE interior black point at (60, 0) — no duplicate x
+    — with two preview fires total."""
+    page = _halves_page(200, 200, 30, 60)
+    calls: list = []
+    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    baseline = len(calls)
+
+    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg.pick_surface, 50, 100)
+    assert dlg._channel_points["RGB"] == [(0, 0), (30, 0), (255, 255)]
+    _click_pick_at(dlg.pick_surface, 150, 100)  # still armed black
+    master = dlg._channel_points["RGB"]
+    assert (60, 0) in master
+    interior = [p for p in master if p[0] not in (0, 255)]
+    assert interior == [(60, 0)]  # ONE interior point, no duplicate x
+    assert len(calls) == baseline + 2
+
+
+@pytest.mark.gui
+def test_auto_button_injects_percentile_points_from_precomputed_histogram(
+    qtbot,
+) -> None:
+    """Auto derives (b, w) from the ALREADY-COMPUTED RGB histogram via
+    ``image_ops.auto_levels_points`` (thresholds 4.5 / 895.5 on the 900px
+    fixture -> (100, 200)) and injects both interior points with ONE
+    preview fire; the histogram array is identity- AND byte-unchanged
+    (D-08: read, never recomputed, never mutated)."""
+    vals = [10] * 4 + [100] * 300 + [150] * 292 + [200] * 300 + [250] * 4
+    assert len(vals) == 900
+    arr = np.array(vals, dtype=np.uint8).reshape(30, 30)
+    page = np.stack([arr, arr, arr], axis=-1)
+    calls: list = []
+    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    baseline = len(calls)
+    assert dlg.auto_btn.isEnabled()
+
+    hist_ref = dlg._histograms["RGB"]
+    hist_copy = hist_ref.copy()
+    QTest.mouseClick(dlg.auto_btn, Qt.MouseButton.LeftButton)
+
+    assert dlg._channel_points["RGB"] == [(0, 0), (100, 0), (200, 255), (255, 255)]
+    assert dlg.curve_widget._points[0] == (0, 0)
+    assert dlg.curve_widget._points[-1] == (255, 255)
+    assert len(calls) == baseline + 1  # exactly ONE fire
+    # The same helper on the same input, computed in-test.
+    assert auto_levels_points(hist_ref, 0.005) == (100, 200)
+    # D-08: the precomputed array is read, never replaced or mutated.
+    assert dlg._histograms["RGB"] is hist_ref
+    assert np.array_equal(dlg._histograms["RGB"], hist_copy)
+
+
+@pytest.mark.gui
+def test_pick_and_auto_inert_without_page_image(qtbot) -> None:
+    """Bare-ctor law: with no page image the three controls still exist,
+    Auto is disabled, and both ``_on_pick`` and a REAL thumbnail click are
+    no-ops (no crash, no state change)."""
+    dlg = _make_dialog(qtbot)  # no img
+    assert dlg.pick_white_btn is not None and dlg.pick_black_btn is not None
+    assert dlg.auto_btn is not None
+    assert not dlg.auto_btn.isEnabled()
+    master_before = list(dlg._channel_points["RGB"])
+
+    dlg._on_auto()  # no histogram -> no-op
+    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    assert dlg._pick_mode == "black"
+    dlg._on_pick(0, 0)  # no page -> no-op
+    QTest.mouseClick(
+        dlg.pick_surface,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        QPoint(5, 5),
+    )
+    assert dlg._channel_points["RGB"] == master_before == [(0, 0), (255, 255)]
+
+
+@pytest.mark.gui
+def test_pick_forces_rgb_master_channel(qtbot) -> None:
+    """Picks land on the RGB MASTER regardless of the viewed channel: with
+    R selected, a black pick switches ``_current_channel`` back to RGB,
+    injects into ``_channel_points['RGB']``, and leaves the per-channel
+    lists at their untouched diagonals (locked 'RGB master only')."""
+    page = _halves_page(200, 200, 30, 220)
+    dlg = _make_dialog(qtbot, img=page)
+    QTest.mouseClick(dlg.channel_buttons["R"], Qt.MouseButton.LeftButton)
+    assert dlg._current_channel == "R"
+
+    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg.pick_surface, 50, 100)
+
+    assert dlg._current_channel == "RGB"
+    assert dlg.channel_buttons["RGB"].isChecked()
+    assert dlg.curve_widget._points is dlg._channel_points["RGB"]
+    assert (30, 0) in dlg._channel_points["RGB"]
+    assert dlg._channel_points["R"] == [(0, 0), (255, 255)]
+
+
+@pytest.mark.gui
+def test_apply_after_picks_carries_interior_points_in_result_values(
+    qtbot, monkeypatch
+) -> None:
+    """Apply after picks: ``result_values[0]`` carries the interior master
+    points as a DETACHED copy with the per-channel dicts untouched; Cancel
+    on a second dialog leaves ``result_values`` at the untouched default
+    (``main_window._on_curves`` consumes the payload opaquely — zero
+    changes there)."""
+    page = _halves_page(200, 200, 30, 220)
+    dlg = _make_dialog(qtbot, img=page)
+    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg.pick_surface, 50, 100)
+    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg.pick_surface, 150, 100)
+
+    accepted: list = []
+    monkeypatch.setattr(dlg, "accept", lambda: accepted.append(True))
+    QTest.mouseClick(dlg.apply_btn, Qt.MouseButton.LeftButton)
+    assert accepted == [True]
+    master, channels = dlg.result_values
+    assert master == [(0, 0), (30, 0), (220, 255), (255, 255)]
+    assert channels["R"] == [(0, 0), (255, 255)]
+    assert master is not dlg._channel_points["RGB"]  # detached copy
+
+    # Cancel on a second dialog: result_values stays the untouched default.
+    dlg2 = _make_dialog(qtbot, img=page.copy())
+    QTest.mouseClick(dlg2.pick_black_btn, Qt.MouseButton.LeftButton)
+    _click_pick_at(dlg2.pick_surface, 50, 100)
+    QTest.mouseClick(dlg2.cancel_btn, Qt.MouseButton.LeftButton)
+    assert dlg2.result() == QDialog.DialogCode.Rejected
+    assert dlg2.result_values[0] == [(0, 0), (255, 255)]

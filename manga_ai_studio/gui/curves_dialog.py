@@ -20,6 +20,14 @@ rows sync to the endpoints, the gamma row syncs to the curve's sampled output
 at input 128 (A3), the In/Out spins drive the selected point, and everything
 is cross-clamped (black max = white−1, white min = black+1; T-05-07
 discipline) in ONE ``_updating``-guarded pass.
+
+The level-pick surface (quick-261102-ifg) rides the same single driver: a
+Pick White / Pick Black click on the whole-page thumbnail (or the Auto
+button's percentile points from the precomputed histogram) injects interior
+master points through ``CurveWidget._add_point`` and fires ``_refresh``
+exactly ONCE — the picked patch statistic is the full-res MEDIAN luminance
+(``image_ops.patch_level``, a deliberate deviation from the canonical
+GIMP/darktable mean, taken for JPEG-halo robustness).
 """
 from __future__ import annotations
 
@@ -27,7 +35,7 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -55,6 +63,11 @@ _HIT_RADIUS = 10  # px point hit-test radius (click selects/drags within it)
 _HANDLE_SIZE = 8  # interior point handle (px)
 _ENDPOINT_SIZE = 10  # endpoint handle (px) — visually distinct
 _PLOT_MARGIN = 8  # plot square inset from the widget edges (px)
+
+# Pick-surface thumbnail bounds (quick-261102-ifg): the static whole-page
+# thumbnail fits within this box, never upscaled (the _Minimap discipline).
+_PICK_THUMB_MAX_W = 180
+_PICK_THUMB_MAX_H = 240
 
 # Dark QSS for the dialog (UI-SPEC §Color tokens — the Levels dialog QSS
 # block extended with QToolButton (channel switcher accent checked state) +
@@ -373,6 +386,113 @@ class CurveWidget(QWidget):
         super().keyPressEvent(event)
 
 
+class _PickSurface(QLabel):
+    """The whole-page level-pick surface (quick-261102-ifg) — the
+    ``_Minimap`` discipline mirrored with pick markers instead of a region
+    rect.
+
+    Holds NO dialog state, NO timer, and never renders: ``set_page`` builds
+    the STATIC whole-page thumbnail ONCE (a fit-scale downscale within
+    ``_PICK_THUMB_MAX_W`` x ``_PICK_THUMB_MAX_H``, capped at 1.0 — never
+    upscaled); the stored ``_scale`` is the single source for the pick
+    markers AND the inverse click map. A left click reports
+    ``on_pick(px, py)`` in FULL-RESOLUTION page coordinates on PRESS only
+    (a pick is one click — no drag-picking). ``set_marks`` stores the
+    page-coord marker tuples (test-visible) and repaints; ``paintEvent``
+    draws the pixmap plus at most two accent ``#00d4ff`` markers mapped by
+    the scale — the black pick a 6px FILLED square, the white pick a 6px
+    OUTLINED square (the accent is the only color; zero new QSS rules).
+
+    Fidelity rule: the thumbnail is a navigation aid ONLY — the patch
+    statistic is always read from the caller's full-res page array
+    (``image_ops.patch_level``), never from the downscaled pixmap's
+    interpolated pixels. Page-less (no ``set_page``): paints nothing and a
+    click is a no-op (the bare-ctor law).
+    """
+
+    def __init__(self, on_pick, parent=None) -> None:
+        super().__init__(parent)
+        self._on_pick = on_pick
+        self._page_pixmap: QPixmap | None = None
+        self._scale: float = 1.0
+        self._marks: dict[str, tuple[int, int] | None] = {
+            "black": None,
+            "white": None,
+        }
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_page(self, page: np.ndarray) -> None:
+        """Build the static thumbnail ONCE from the page:
+        ``scale = min(_PICK_THUMB_MAX_W/pw, _PICK_THUMB_MAX_H/ph, 1.0)``.
+        The ``QImage(...).copy()`` is the Qt-boundary detach (the pixmap
+        owns its pixels past the ndarray's lifetime)."""
+        ph, pw = page.shape[:2]
+        scale = min(_PICK_THUMB_MAX_W / pw, _PICK_THUMB_MAX_H / ph, 1.0)
+        tw = max(1, int(round(pw * scale)))
+        th = max(1, int(round(ph * scale)))
+        img = QImage(page.data, pw, ph, pw * 3, QImage.Format.Format_RGB888)
+        self._page_pixmap = QPixmap.fromImage(img.copy()).scaled(
+            tw,
+            th,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self._scale = tw / pw
+        self.setFixedSize(tw, th)
+
+    def _page_pos(self, event) -> tuple[int, int]:
+        """Inverse map: widget pos / scale -> PAGE coordinates, clamped to
+        the page's last pixel (the ``_Minimap`` map verbatim shape — the
+        widget may be smaller than the page, and a fabricated event may
+        land outside the widget)."""
+        px = int(event.position().x() / self._scale)
+        py = int(event.position().y() / self._scale)
+        if self._page_pixmap is not None:
+            pw = int(round(self._page_pixmap.width() / self._scale))
+            ph = int(round(self._page_pixmap.height() / self._scale))
+            px = min(max(px, 0), pw - 1)
+            py = min(max(py, 0), ph - 1)
+        return (px, py)
+
+    def set_marks(self, black_xy, white_xy) -> None:
+        """Store the page-coord marker tuples (test-visible) and repaint —
+        the only trigger for a repaint besides the page itself."""
+        self._marks = {"black": black_xy, "white": white_xy}
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        painter = QPainter(self)
+        if self._page_pixmap is not None:
+            painter.drawPixmap(0, 0, self._page_pixmap)
+        if self._page_pixmap is not None and any(
+            m is not None for m in self._marks.values()
+        ):
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            pen = QPen(QColor("#00d4ff"))  # the accent — zero new palette colors
+            pen.setWidth(2)
+            painter.setPen(pen)
+            for kind in ("black", "white"):
+                m = self._marks.get(kind)
+                if m is None:
+                    continue
+                mx, my = m[0] * self._scale, m[1] * self._scale
+                rect = QRectF(mx - 3.0, my - 3.0, 6.0, 6.0)  # 6px square
+                if kind == "black":
+                    painter.setBrush(QColor("#00d4ff"))  # filled
+                    painter.drawRect(rect)
+                else:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)  # outlined
+                    painter.drawRect(rect)
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._page_pixmap is None:
+            return  # page-less click: a no-op (the bare-ctor law)
+        self._on_pick(*self._page_pos(event))
+
+
 class CurvesDialog(QDialog):
     """Collector + preview driver for the Curves flow (D-01…D-08, PROJ-04).
 
@@ -388,6 +508,17 @@ class CurvesDialog(QDialog):
     drives the composed preview through the single ``_preview`` driver.
     ``[Apply]`` stores ``result_values = (master_points, channel_points)``
     for the MainWindow (plan 06-05 ``_on_curves``).
+
+    The level-pick row (quick-261102-ifg) — whole-page thumbnail + Pick
+    White / Pick Black droppers + Auto — follows the same law: each pick
+    or Auto click injects interior RGB-master points via
+    ``CurveWidget._add_point`` (last-wins, re-picks move the point) and
+    fires ``_refresh`` exactly ONCE; the black/white ROW spins are endpoint
+    OUTPUTS and are never driven by picks. The picked value is the
+    full-res patch MEDIAN (``image_ops.patch_level`` — deliberately not
+    the canonical GIMP/darktable mean, for JPEG-halo robustness), and Auto
+    reads the precomputed D-08 histogram via
+    ``image_ops.auto_levels_points`` without ever recomputing it.
     """
 
     # Gamma log-slider mapping (UI-SPEC surface 30 range 0.10..4.00) — the
@@ -411,6 +542,8 @@ class CurvesDialog(QDialog):
         "Darken": "Darken midtones.",
     }
     CHANNELS = ("RGB", "R", "G", "B")
+    # Level-pick dropper arming (quick-261102-ifg): button text -> mode.
+    _PICK_MODE_BY_TEXT = {"Pick White": "white", "Pick Black": "black"}
 
     def __init__(
         self,
@@ -434,6 +567,14 @@ class CurvesDialog(QDialog):
         self._gamma_syncing = False
         self._selected = 0
         self._current_channel = "RGB"
+        # Level-pick state (quick-261102-ifg): the armed dropper mode
+        # ("white"/"black"/None) + the last picked input values and their
+        # page-coord marker positions (None until first pick).
+        self._pick_mode: str | None = None
+        self._picked_black_x: int | None = None
+        self._picked_white_x: int | None = None
+        self._picked_black_pos: tuple[int, int] | None = None
+        self._picked_white_pos: tuple[int, int] | None = None
         # D-08: per-channel histograms computed ONCE at open from a detached
         # copy of the page image (Pitfall 2/5) — never recomputed while
         # editing. Master = luminance, R/G/B = the plane (A7).
@@ -524,6 +665,48 @@ class CurvesDialog(QDialog):
         form.addRow("White point:", self._row(self.white_slider, self.white_spin))
         root.addLayout(form)
 
+        # ---- level-pick row (quick-261102-ifg): thumbnail + controls ----
+        # The static whole-page thumbnail (pick surface) left, the dropper
+        # + Auto controls right. The two pick buttons are checkable in an
+        # exclusive QButtonGroup (the channel-switcher pattern), NEITHER
+        # checked at birth; Auto is disabled at birth when the dialog has
+        # no precomputed RGB histogram. All three ride the existing QSS
+        # blocks — zero new QSS rules.
+        self.pick_surface = _PickSurface(self._on_pick, self)
+        if page_image is not None:
+            self.pick_surface.set_page(page_image)
+        pick_row = QHBoxLayout()
+        pick_row.addWidget(self.pick_surface)
+        pick_controls = QVBoxLayout()
+        self.pick_white_btn = QToolButton(self)
+        self.pick_white_btn.setText("Pick White")
+        self.pick_white_btn.setCheckable(True)
+        self.pick_white_btn.setToolTip(
+            "Arm the white dropper, then click the whitest page point."
+        )
+        self.pick_black_btn = QToolButton(self)
+        self.pick_black_btn.setText("Pick Black")
+        self.pick_black_btn.setCheckable(True)
+        self.pick_black_btn.setToolTip(
+            "Arm the black dropper, then click the blackest page point."
+        )
+        self.pick_group = QButtonGroup(self)
+        self.pick_group.setExclusive(True)
+        self.pick_group.addButton(self.pick_white_btn)
+        self.pick_group.addButton(self.pick_black_btn)
+        self.auto_btn = QPushButton("Auto", self)
+        self.auto_btn.setToolTip(
+            "Set both points automatically (0.5% percentile clip)."
+        )
+        self.auto_btn.setEnabled(self._histograms["RGB"] is not None)
+        pick_controls.addWidget(self.pick_white_btn)
+        pick_controls.addWidget(self.pick_black_btn)
+        pick_controls.addWidget(self.auto_btn)
+        pick_controls.addStretch(1)
+        pick_row.addLayout(pick_controls)
+        pick_row.addStretch(1)
+        root.addLayout(pick_row)
+
         # ---- the curve grid (stretch) ------------------------------------
         self.curve_widget = CurveWidget(self)
         # Hand the widget the CURRENT channel's list by reference — widget
@@ -598,6 +781,13 @@ class CurvesDialog(QDialog):
         # Channel switcher (D-06): exclusive checkable QToolButtons; the
         # clicked channel's points + histogram load into the widget.
         self.channel_group.buttonClicked.connect(self._on_channel_clicked)
+
+        # Level picks (quick-261102-ifg): arming a dropper sets the pick
+        # mode (unchecking disarms it); Auto derives (b, w) from the
+        # precomputed RGB histogram. Neither arm nor disarm refreshes —
+        # only a pick or an Auto click fires _refresh, exactly once each.
+        self.pick_group.buttonClicked.connect(self._on_pick_mode_clicked)
+        self.auto_btn.clicked.connect(self._on_auto)
 
         # Apply the initial state once: clamps + preview with the defaults.
         self._refresh()
@@ -715,6 +905,110 @@ class CurvesDialog(QDialog):
         self._selected = min(self._selected, len(self._channel_points[name]) - 1)
         self.curve_widget._selected = self._selected
         self.curve_widget.update()
+        self._refresh()
+
+    # ------------------------------------------- level picks (quick-261102-ifg)
+    def _on_pick_mode_clicked(self, button) -> None:
+        """Arm/disarm a dropper from its button (text -> mode map).
+
+        Checking a dropper arms that mode; unchecking it (clicking the
+        armed button again) disarms picking entirely. No refresh — nothing
+        visible changes until a pick lands.
+        """
+        mode = self._PICK_MODE_BY_TEXT.get(button.text())
+        self._pick_mode = mode if button.isChecked() else None
+
+    def _force_rgb_master(self) -> None:
+        """Switch to the RGB master channel — the ``_on_channel_clicked``
+        body mirrored MINUS its trailing ``_refresh`` (the pick path fires
+        exactly one). Picks always land on the master list regardless of
+        the viewed channel (locked 'RGB master only').
+        """
+        if self._current_channel == "RGB":
+            return
+        self._current_channel = "RGB"
+        self.curve_widget._points = self._channel_points["RGB"]
+        self.curve_widget._histogram = self._histograms.get("RGB")
+        self._selected = min(self._selected, len(self._channel_points["RGB"]) - 1)
+        self.curve_widget._selected = self._selected
+        self.channel_buttons["RGB"].setChecked(True)
+        self.curve_widget.update()
+
+    def _remove_pick_point(self, prev: int | None) -> None:
+        """Drop the previous same-kind pick point so a re-pick MOVES the
+        point (interior x only — the 0/255 endpoints are never removed;
+        endpoint-x picks rewrite the endpoint values, which is benign).
+        The pick owns its x: a user point at the same x was already
+        last-wins overwritten by ``_add_point``.
+        """
+        if prev is None or prev in (0, 255):
+            return
+        pts = self.curve_widget._points
+        for i, (px, _py) in enumerate(pts):
+            if px == prev:
+                del pts[i]
+                break
+
+    def _on_pick(self, px: int, py: int) -> None:
+        """A thumbnail pick -> the interior master point (quick-261102-ifg).
+
+        The picked value ``v = patch_level(self._page_image, px, py)`` is
+        an INPUT level: black -> (v, 0), white -> (v, 255) — never a
+        black/white row edit (those rows drive the endpoint OUTPUTS). The
+        refuse-to-invert guard (the darktable precedent) is load-bearing:
+        ``_refresh``'s endpoint cross-clamp never touches interior points,
+        so a white pick at v <= the picked black (or a black pick at
+        v >= the picked white) is REFUSED — no injection, no refresh.
+        Endpoint-x collisions are benign and documented: v == 0 rewrites
+        (0, 0) and v == 255 rewrites (255, 255) — the endpoint VALUES are
+        unchanged. ONE ``_refresh()`` per accepted pick (the single
+        preview driver; the rows resync themselves from the endpoints).
+        """
+        if self._page_image is None or self._pick_mode is None:
+            return
+        v = image_ops.patch_level(self._page_image, px, py)
+        if self._pick_mode == "white":
+            if self._picked_black_x is not None and v <= self._picked_black_x:
+                return  # refuse to invert
+            prev, y = self._picked_white_x, 255
+        else:
+            if self._picked_white_x is not None and v >= self._picked_white_x:
+                return  # refuse to invert
+            prev, y = self._picked_black_x, 0
+        self._force_rgb_master()
+        self._remove_pick_point(prev)
+        self.curve_widget._add_point(v, y)
+        if y == 0:
+            self._picked_black_x = v
+            self._picked_black_pos = (px, py)
+        else:
+            self._picked_white_x = v
+            self._picked_white_pos = (px, py)
+        self.pick_surface.set_marks(self._picked_black_pos, self._picked_white_pos)
+        self._refresh()
+
+    def _on_auto(self) -> None:
+        """Auto levels: percentile (b, w) from the precomputed histogram.
+
+        ``image_ops.auto_levels_points(self._histograms['RGB'], 0.005)``
+        reads the ALREADY-COMPUTED D-08 array (never recomputed, never
+        mutated) and enforces white >= black + 1 by construction — there
+        is no refusal path. Both pick points are replaced and ONE
+        ``_refresh()`` fires; the pick markers keep their positions (Auto
+        derives from the histogram, not a page location).
+        """
+        hist = self._histograms.get("RGB")
+        if hist is None:
+            return
+        b, w = image_ops.auto_levels_points(hist, clip=0.005)
+        self._force_rgb_master()
+        self._remove_pick_point(self._picked_black_x)
+        self._remove_pick_point(self._picked_white_x)
+        self.curve_widget._add_point(b, 0)
+        self.curve_widget._add_point(w, 255)
+        self._picked_black_x = b
+        self._picked_white_x = w
+        self.pick_surface.set_marks(self._picked_black_pos, self._picked_white_pos)
         self._refresh()
 
     # ---------------------------------------------------------------- driver
