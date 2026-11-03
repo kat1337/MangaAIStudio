@@ -1277,3 +1277,195 @@ def test_sharpen_page_stage_cache_reuses_stages_rebuilds_on_key_change_and_skips
     out0 = image_ops.sharpen_page(page, 0, 8, 6, 1, stage_cache=cache)
     assert np.array_equal(out0, page)
     assert len(cache) == before, "identity short-circuit must not create keys"
+
+
+# ---------------------------------------------------------------------------
+# Level picks (quick-261102-ifg Task 1) — auto_levels_points + patch_level,
+# the pure math behind the Curves dialog white/black point picker + Auto
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_auto_levels_points_dust_and_bulk_percentiles() -> None:
+    """Dust at both ends is skipped and the bulk spikes are found: the
+    nearest-bin-above CDF walk over hist[0]=4 / hist[40]=496 / hist[200]=496
+    / hist[255]=4 (total 1000, thresholds 5.0 / 995.0 — the cdf jumps to 500
+    at bin 40 and to 996 at bin 200) lands exactly on (40, 200); the 0.4%
+    dust at each end is never picked. The input histogram is byte-identical
+    after the call (the never-mutate contract — the dialog passes its
+    precomputed D-08 float64 array)."""
+    hist = np.zeros(256, dtype=np.float64)
+    hist[0] = 4
+    hist[40] = 496
+    hist[200] = 496
+    hist[255] = 4
+    before = hist.copy()
+    assert image_ops.auto_levels_points(hist) == (40, 200)
+    assert np.array_equal(hist, before), "the histogram must never be mutated"
+    # Explicit clip default — same walk, same result.
+    assert image_ops.auto_levels_points(hist, clip=0.005) == (40, 200)
+
+
+@pytest.mark.unit
+def test_auto_levels_points_clip_fraction_honored() -> None:
+    """The clip parameter demonstrably moves BOTH points inward: on the
+    uniform ramp hist[i]=1 (total 256, cdf(i) = i + 1), clip 0.005 gives
+    thresholds 1.28 / 254.72 -> (1, 254) while clip 0.10 gives 25.6 / 230.4
+    -> (25, 230)."""
+    hist = np.ones(256, dtype=np.float64)
+    assert image_ops.auto_levels_points(hist, clip=0.005) == (1, 254)
+    assert image_ops.auto_levels_points(hist, clip=0.10) == (25, 230)
+
+
+@pytest.mark.unit
+def test_auto_levels_points_degenerate_histograms() -> None:
+    """Degenerate contract: all-zeros -> the identity (0, 255) with no
+    ZeroDivisionError (a null histogram must level nothing); a single mid
+    spike collapses to (v, v+1); a single spike at 255 degenerates to
+    (254, 255) — every return is a legal monotone map."""
+    assert image_ops.auto_levels_points(np.zeros(256)) == (0, 255)
+    spike = np.zeros(256)
+    spike[128] = 10
+    assert image_ops.auto_levels_points(spike) == (128, 129)
+    edge = np.zeros(256)
+    edge[255] = 1
+    assert image_ops.auto_levels_points(edge) == (254, 255)
+
+
+@pytest.mark.unit
+def test_auto_levels_points_always_white_at_least_black_plus_1() -> None:
+    """Property: on adversarial histograms (both spikes at the dark end,
+    all mass below clip*total, all mass above (1-clip)*total, alternating
+    dust, one dominant spike) every return satisfies 0 <= b <= 254,
+    1 <= w <= 255, and w >= b + 1."""
+    adversarial = []
+    h1 = np.zeros(256)
+    h1[0] = 10
+    h1[1] = 20  # both spikes at the dark end
+    adversarial.append(h1)
+    h2 = np.zeros(256)
+    h2[1] = 5  # ALL mass below clip*total
+    adversarial.append(h2)
+    h3 = np.zeros(256)
+    h3[250] = 5  # ALL mass above (1-clip)*total
+    adversarial.append(h3)
+    h4 = np.array([float(i % 2) for i in range(256)])  # alternating dust
+    adversarial.append(h4)
+    h5 = np.zeros(256)
+    h5[128] = 1e9  # one dominant spike
+    adversarial.append(h5)
+    for hist in adversarial:
+        b, w = image_ops.auto_levels_points(hist)
+        assert 0 <= b <= 254, f"black out of range for {hist.tolist().count(0)}-zero hist: {(b, w)}"
+        assert 1 <= w <= 255, f"white out of range: {(b, w)}"
+        assert w >= b + 1, f"white must be >= black + 1, got {(b, w)}"
+
+
+@pytest.mark.unit
+def test_patch_level_median_statistic_pinned_where_mean_differs() -> None:
+    """The patch statistic is the MEDIAN of luminance over the 5x5 odd
+    square — a deliberate deviation from the canonical GIMP/darktable MEAN
+    (JPEG-halo/dust robustness): on a window holding 12 pixels at 200 and
+    13 at 240 the median is 240 while the mean is
+    (12*200 + 13*240) / 25 = 220.8 — the function must return 240 (the
+    deviation is the contract, both numbers stated).
+
+    Transpose trap on the same page family: ``x`` is the COLUMN, ``y`` is
+    the ROW — a horizontal stripe of 100 on a 240 field sampled at
+    (x=10, y=50) reads 100; a row/col swap reads columns 8..12 (all 240)
+    and fails."""
+    page = np.full((120, 120, 3), 240, dtype=np.uint8)
+    # 5x5 window centered at (x=60, y=60): 12 px at 200, 13 px stay 240.
+    coords = [(y, x) for y in range(58, 63) for x in range(58, 63)]
+    for y, x in coords[:12]:
+        page[y, x] = 200
+    assert image_ops.patch_level(page, 60, 60) == 240
+    assert (12 * 200 + 13 * 240) / 25 == 220.8  # the mean that is NOT used
+
+    # Transpose trap: rows 40..60 inclusive hold 100 on the 240 field.
+    page2 = np.full((120, 120, 3), 240, dtype=np.uint8)
+    page2[40:61, :, :] = 100
+    assert image_ops.patch_level(page2, 10, 50) == 100
+
+
+@pytest.mark.unit
+def test_patch_level_edge_clipped_patches_and_validation() -> None:
+    """A corner click reads the edge-clipped 3x3 corner patch (no
+    IndexError — the exact corner median against an independent in-test
+    recomputation), (W-1, H-1) symmetric; OOB centers (x = -1 / x = W /
+    y = H) and non-(H,W,3)-uint8 pages raise ValueError — the GUI's inverse
+    map already clamps, so an OOB call is a programming error that must
+    fail loudly (the shape contract: the levels_page ValueError message)."""
+    quad = np.zeros((40, 30, 3), dtype=np.uint8)  # H=40 rows, W=30 cols
+    quad[:20, :15] = 90  # top-left quadrant
+    quad[:20, 15:] = 60  # top-right
+    quad[20:, :15] = 150  # bottom-left
+    quad[20:, 15:] = 220  # bottom-right
+
+    def _lum(block: np.ndarray) -> np.ndarray:
+        return (
+            0.299 * block[..., 0].astype(np.float64)
+            + 0.587 * block[..., 1].astype(np.float64)
+            + 0.114 * block[..., 2].astype(np.float64)
+        )
+
+    corner = quad[0:3, 0:3]  # the clipped 3x3 at (0, 0)
+    expected = int(round(float(np.median(_lum(corner)))))
+    assert image_ops.patch_level(quad, 0, 0) == expected == 90
+    corner2 = quad[37:40, 27:30]  # the clipped 3x3 at (W-1, H-1)
+    expected2 = int(round(float(np.median(_lum(corner2)))))
+    assert image_ops.patch_level(quad, 29, 39) == expected2 == 220
+
+    with pytest.raises(ValueError):
+        image_ops.patch_level(quad, -1, 0)  # x < 0
+    with pytest.raises(ValueError):
+        image_ops.patch_level(quad, 30, 0)  # x == W
+    with pytest.raises(ValueError):
+        image_ops.patch_level(quad, 0, 40)  # y == H
+    with pytest.raises(ValueError):
+        image_ops.patch_level(np.zeros((10, 10, 4), np.uint8), 5, 5)
+    with pytest.raises(ValueError):
+        image_ops.patch_level(np.zeros((10, 10, 3), np.float32), 5, 5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "b,w",
+    [
+        (0, 255),
+        (0, 100),
+        (50, 255),
+        (32, 224),
+        (10, 11),
+        (127, 128),
+        (200, 250),
+        (1, 254),
+    ],
+)
+def test_pick_path_curve_lut_battery(b: int, w: int) -> None:
+    """The pick path's OWN math pinned: curve_lut([(0,0),(b,0),(w,255),
+    (255,255)]) is 0 for every v <= b, 255 for every v >= w, keeps the
+    (0,0)/(255,255) endpoints, is monotone non-decreasing, and equals the
+    documented np.interp + round composition exactly.
+
+    The cross-check vs levels_lut(b, w, 1.0) is BOUNDED at max|delta| <= 1
+    — NEVER equality: the research's 32,640-pair battery measured +/-1
+    divergence at half-boundary inputs on 4.1% of (b,w) pairs (e.g.
+    b=0, w=100, v=50: curve 127 vs levels 128 — np.interp's 2.55 slope is
+    an inexact double while levels' (v-b)/(w-b)*255 hits the exact .5).
+    Never loosen to equality, never tighten to 0."""
+    lut = image_ops.curve_lut([(0, 0), (b, 0), (w, 255), (255, 255)])
+    assert lut.dtype == np.uint8 and lut.shape == (256,)
+    assert bool(np.all(lut[: b + 1] == 0)), f"v <= {b} must map to 0"
+    assert bool(np.all(lut[w:] == 255)), f"v >= {w} must map to 255"
+    assert lut[0] == 0 and lut[255] == 255
+    assert bool(np.all(np.diff(lut.astype(np.int16)) >= 0))
+    expected = np.clip(
+        np.round(np.interp(np.arange(256), [0, b, w, 255], [0, 0, 255, 255])),
+        0,
+        255,
+    )
+    assert np.array_equal(lut, expected), "the documented np.interp + round math"
+    ref = image_ops.levels_lut(b, w, 1.0)
+    delta = int(np.max(np.abs(lut.astype(int) - ref.astype(int))))
+    assert delta <= 1, f"levels cross-check must stay bounded at +/-1, got {delta}"

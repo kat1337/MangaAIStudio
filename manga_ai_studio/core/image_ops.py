@@ -600,6 +600,88 @@ def curves_page(
 
 
 # ---------------------------------------------------------------------------
+# Level picks (quick-261102-ifg) — percentile Auto + the patch median sampler
+# ---------------------------------------------------------------------------
+
+
+def auto_levels_points(hist, clip: float = 0.005) -> tuple[int, int]:
+    """Derive ``(black, white)`` input-level points from a 256-bin histogram.
+
+    The percentile-clip Auto of the scanlation levelers: ``clip`` is the
+    per-end fraction of total mass discarded before each point (Adobe's
+    Levels default 0.5% — GIMP uses 0.6% — chosen here). ``hist`` is any
+    numeric 256-bin array (the dialog passes its precomputed D-08 float64
+    luminance histogram). ``total == 0`` returns the identity ``(0, 255)``
+    — a null histogram must level nothing, and must never divide by zero.
+
+    Otherwise ``cdf = np.cumsum(hist)`` and each point is the FIRST bin
+    whose cumulative mass reaches the threshold — the nearest-bin-above
+    form ``np.searchsorted(cdf, clip * total)`` /
+    ``np.searchsorted(cdf, (1.0 - clip) * total)``. Guards:
+    ``black = min(black, 254)`` and
+    ``white = min(max(white, black + 1), 255)`` — ``white >= black + 1``
+    ALWAYS holds, so a single spike at 255 degenerates to ``(254, 255)``
+    and a single mid spike to ``(v, v + 1)`` (both legal monotone maps).
+    Pure function: ``hist`` is read, never mutated.
+    """
+    arr = np.asarray(hist, dtype=np.float64)
+    total = float(arr.sum())
+    if total == 0.0:
+        return (0, 255)
+    cdf = np.cumsum(arr)
+    black = int(np.searchsorted(cdf, clip * total))
+    white = int(np.searchsorted(cdf, (1.0 - clip) * total))
+    black = min(black, 254)
+    white = min(max(white, black + 1), 255)
+    return (black, white)
+
+
+def patch_level(page_rgb: np.ndarray, x: int, y: int, radius: int = 2) -> int:
+    """The picked white/black point value: MEDIAN luminance over the patch.
+
+    The eyedropper statistic for the Curves level picker
+    (quick-261102-ifg): the odd square of side ``2*radius + 1`` in
+    FULL-RESOLUTION IMAGE pixels around ``(x, y)``, edge-clipped at the
+    page bounds — ``page[max(0, y-r):min(H, y+r+1),
+    max(0, x-r):min(W, x+r+1)]`` — so a corner click still reads a valid
+    3x3. Luminance uses the SAME 0.299/0.587/0.114 float64 weights as the
+    Curves dialog's histogram (pick values live in the curve's x-space).
+    The statistic is the MEDIAN — a DELIBERATE deviation from the canonical
+    GIMP/darktable MEAN (the median is robust to JPEG halos and dust
+    specks around the click; the deviation is the feature, not an
+    accident). Returns ``int(round(median))`` clamped to ``[0, 255]``.
+
+    ``x`` is the COLUMN, ``y`` is the ROW (the ``_rotate_point``
+    convention). Validates ``(H, W, 3)`` uint8 (the ``levels_page``
+    ValueError message) and ``0 <= x < W``, ``0 <= y < H`` — the GUI's
+    inverse click map already clamps, so an out-of-bounds call is a
+    programming error that must fail loudly. The page is never mutated.
+    """
+    if (
+        page_rgb.ndim != 3
+        or page_rgb.shape[2] != 3
+        or page_rgb.dtype != np.uint8
+    ):
+        raise ValueError("expected (H,W,3) uint8 RGB")
+    h_img, w_img = page_rgb.shape[:2]
+    if not 0 <= x < w_img:
+        raise ValueError(f"x must be a column index in [0, {w_img - 1}], got {x}")
+    if not 0 <= y < h_img:
+        raise ValueError(f"y must be a row index in [0, {h_img - 1}], got {y}")
+    r = int(radius)
+    patch = page_rgb[
+        max(0, y - r) : min(h_img, y + r + 1),
+        max(0, x - r) : min(w_img, x + r + 1),
+    ]
+    lum = (
+        0.299 * patch[..., 0].astype(np.float64)
+        + 0.587 * patch[..., 1].astype(np.float64)
+        + 0.114 * patch[..., 2].astype(np.float64)
+    )
+    return int(min(255, max(0, round(float(np.median(lum))))))
+
+
+# ---------------------------------------------------------------------------
 # Denoise (quick-260927-gde) — fastNlMeans via the vendored panelcleaner ops
 # ---------------------------------------------------------------------------
 
