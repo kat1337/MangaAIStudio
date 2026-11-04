@@ -880,6 +880,22 @@ def test_curves_cancel_fresh_page_no_baseline_poison(
 # ===========================================================================
 
 
+@pytest.fixture(autouse=True)
+def _no_overlay_windows(monkeypatch):
+    """Never MAP pick-overlay windows in the test environment.
+
+    The suite runs onscreen (no QT_QPA_PLATFORM=offscreen in this repo),
+    and _LevelPickOverlay is a fullscreen StaysOnOnTop Tool window that
+    calls activateWindow() in showEvent — shown for real, every arming
+    test would flash over the user's desktop and steal focus. Arming is
+    still asserted via the overlay object's existence/state; only its
+    on-screen mapping is suppressed (show() -> no-op).
+    """
+    from manga_ai_studio.gui.curves_dialog import _LevelPickOverlay
+
+    monkeypatch.setattr(_LevelPickOverlay, "show", lambda self: None)
+
+
 def _halves_page(h: int, w: int, left: int, right: int) -> np.ndarray:
     """A gray page (r == g == b, so luminance == value) with the left half
     of the COLUMNS at ``left`` and the right half at ``right``."""
