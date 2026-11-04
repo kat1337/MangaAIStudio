@@ -176,3 +176,48 @@ doesn't work. Replacement (commit 16ed9b3):
   without a page); the 2 `patch_level` core tests removed.
 - Suite: **1665 collected = 1667 − 2**; full run **1665 passed, 0
   failed** (175.9 s).
+
+## Amendment 2 (same task, later session) — crosshair-over-original redesign
+
+The QColorDialog flow still cost three clicks and hid the result until OK
+(user report: "not what I envisioned — this tool should be a lot more
+interactive"), and re-picking sampled the GRADED canvas — a moving target.
+Redesign (commit 6941176):
+
+- **Straight to the crosshair:** arming Pick White/Black shows
+  ``_LevelPickOverlay`` IMMEDIATELY (the ``ScreenGrabOverlay`` discipline
+  from ocr_grab.py: frameless translucent Tool window, 1-alpha hit-test
+  fill, CrossCursor, plain show(), parented to the modal dialog so it is
+  exempt from the dialog's modality). Esc/right-click cancels; a hint
+  chip names the point.
+- **Original while armed:** the canvas swaps to the pre-Curves base the
+  moment a dropper arms — through the SINGLE preview driver (``_preview``
+  sends the base while ``_pick_overlay`` is alive; the structural
+  single-call-site test forced this design and holds). Pick, miss,
+  refusal, or cancel closes the overlay first, so the next refresh snaps
+  the canvas back to the graded preview.
+- **Zoom-proof sampling against the original:** the click's GLOBAL
+  position maps via the new ``canvas.page_pixel_at_global`` to a full-res
+  page pixel, and the restored ``image_ops.patch_level`` reads the 5x5
+  median luminance patch from the detached pre-dialog base (wired in
+  ``main_window._on_curves`` as the ``original_level_callback`` ctor
+  seam). Off-page clicks (None) are ignored.
+- **Finished law:** dialog close while armed drops the overlay (pinned).
+- **Onscreen-suite rule discovered:** the suite runs real windows (no
+  offscreen platform) — the fullscreen StaysOnTop overlay with
+  activateWindow would flash over the user's desktop and steal focus
+  (and slowed a loaded machine's suite run ~5x). Pick tests monkeypatch
+  ``_LevelPickOverlay.show`` to a no-op via an autouse fixture (state is
+  asserted, never visibility) — the standing pattern for any future
+  topmost-window tests.
+- **Tests:** 9 GUI tests reworked to the overlay seam + 2 new (close-
+  while-armed; overlay click/Esc contract) = 11; ``patch_level`` + its 2
+  core tests restored (the helper has a caller again).
+- **Suite: 1669 collected = 1665 + 4** (1665→1667 overlay GUI net +2,
+  +2 restored core); full run under machine load **1666 passed, 3
+  environmental** — the known clipboard/COM pair (file-alone re-run
+  churned to 6 failures with different membership: the documented
+  contention signature) + ``test_denoise_loupe_frame_is_1to1_pane_sized_crop``
+  (new fingerprint, PASSES in isolation 22/22 — load-induced, the
+  documented viewport-under-load family; no denoise code touched).
+  Nothing weakened.
