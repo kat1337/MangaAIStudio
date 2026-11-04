@@ -1280,8 +1280,9 @@ def test_sharpen_page_stage_cache_reuses_stages_rebuilds_on_key_change_and_skips
 
 
 # ---------------------------------------------------------------------------
-# Level picks (quick-261102-ifg Task 1) — auto_levels_points, the pure math
-# behind the Curves dialog Auto button (the droppers sample via QColorDialog)
+# Level picks (quick-261102-ifg Task 1) — auto_levels_points + patch_level,
+# the pure math behind the Curves dialog droppers + Auto (the dropper
+# overlay maps clicks to ORIGINAL full-res page pixels)
 # ---------------------------------------------------------------------------
 
 
@@ -1359,6 +1360,74 @@ def test_auto_levels_points_always_white_at_least_black_plus_1() -> None:
         assert 0 <= b <= 254, f"black out of range for {hist.tolist().count(0)}-zero hist: {(b, w)}"
         assert 1 <= w <= 255, f"white out of range: {(b, w)}"
         assert w >= b + 1, f"white must be >= black + 1, got {(b, w)}"
+
+
+@pytest.mark.unit
+def test_patch_level_median_statistic_pinned_where_mean_differs() -> None:
+    """The patch statistic is the MEDIAN of luminance over the 5x5 odd
+    square — a deliberate deviation from the canonical GIMP/darktable MEAN
+    (JPEG-halo/dust robustness): on a window holding 12 pixels at 200 and
+    13 at 240 the median is 240 while the mean is
+    (12*200 + 13*240) / 25 = 220.8 — the function must return 240 (the
+    deviation is the contract, both numbers stated).
+
+    Transpose trap on the same page family: ``x`` is the COLUMN, ``y`` is
+    the ROW — a horizontal stripe of 100 on a 240 field sampled at
+    (x=10, y=50) reads 100; a row/col swap reads columns 8..12 (all 240)
+    and fails."""
+    page = np.full((120, 120, 3), 240, dtype=np.uint8)
+    # 5x5 window centered at (x=60, y=60): 12 px at 200, 13 px stay 240.
+    coords = [(y, x) for y in range(58, 63) for x in range(58, 63)]
+    for y, x in coords[:12]:
+        page[y, x] = 200
+    assert image_ops.patch_level(page, 60, 60) == 240
+    assert (12 * 200 + 13 * 240) / 25 == 220.8  # the mean that is NOT used
+
+    # Transpose trap: rows 40..60 inclusive hold 100 on the 240 field.
+    page2 = np.full((120, 120, 3), 240, dtype=np.uint8)
+    page2[40:61, :, :] = 100
+    assert image_ops.patch_level(page2, 10, 50) == 100
+
+
+@pytest.mark.unit
+def test_patch_level_edge_clipped_patches_and_validation() -> None:
+    """A corner click reads the edge-clipped 3x3 corner patch (no
+    IndexError — the exact corner median against an independent in-test
+    recomputation), (W-1, H-1) symmetric; OOB centers (x = -1 / x = W /
+    y = H) and non-(H,W,3)-uint8 pages raise ValueError — the caller's
+    mapping already bounds-checks, so an OOB call is a programming error
+    that must fail loudly (the shape contract: the levels_page ValueError
+    message)."""
+    quad = np.zeros((40, 30, 3), dtype=np.uint8)  # H=40 rows, W=30 cols
+    quad[:20, :15] = 90  # top-left quadrant
+    quad[:20, 15:] = 60  # top-right
+    quad[20:, :15] = 150  # bottom-left
+    quad[20:, 15:] = 220  # bottom-right
+
+    def _lum(block: np.ndarray) -> np.ndarray:
+        return (
+            0.299 * block[..., 0].astype(np.float64)
+            + 0.587 * block[..., 1].astype(np.float64)
+            + 0.114 * block[..., 2].astype(np.float64)
+        )
+
+    corner = quad[0:3, 0:3]  # the clipped 3x3 at (0, 0)
+    expected = int(round(float(np.median(_lum(corner)))))
+    assert image_ops.patch_level(quad, 0, 0) == expected == 90
+    corner2 = quad[37:40, 27:30]  # the clipped 3x3 at (W-1, H-1)
+    expected2 = int(round(float(np.median(_lum(corner2)))))
+    assert image_ops.patch_level(quad, 29, 39) == expected2 == 220
+
+    with pytest.raises(ValueError):
+        image_ops.patch_level(quad, -1, 0)  # x < 0
+    with pytest.raises(ValueError):
+        image_ops.patch_level(quad, 30, 0)  # x == W
+    with pytest.raises(ValueError):
+        image_ops.patch_level(quad, 0, 40)  # y == H
+    with pytest.raises(ValueError):
+        image_ops.patch_level(np.zeros((10, 10, 4), np.uint8), 5, 5)
+    with pytest.raises(ValueError):
+        image_ops.patch_level(np.zeros((10, 10, 3), np.float32), 5, 5)
 
 
 @pytest.mark.unit

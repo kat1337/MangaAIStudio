@@ -1075,6 +1075,26 @@ class EditorCanvas(QGraphicsView):
         self.set_image_from_numpy(current)
 
     # -------------------------------------------------- inpaint numpy bridge
+    def page_pixel_at_global(self, global_pos) -> tuple[int, int] | None:
+        """Map a GLOBAL screen position to a page pixel (x, y), else None.
+
+        The dropper seam for the Curves level picker (quick-261102-ifg
+        amendment 2): the click arrives in global coordinates from the
+        fullscreen pick overlay; ``mapFromGlobal`` lands it in the
+        viewport and ``mapToScene`` in scene units — the page pixmap fills
+        the scene 1:1, so scene coords ARE full-res page pixels regardless
+        of zoom/pan. Off-page (or no image) returns None so the caller can
+        ignore the click; ``x`` is the COLUMN, ``y`` the ROW.
+        """
+        qpix = self.image_item.pixmap()
+        if qpix.isNull():
+            return None
+        scene_pos = self.mapToScene(self.mapFromGlobal(global_pos))
+        x, y = int(scene_pos.x()), int(scene_pos.y())
+        if not (0 <= x < qpix.width() and 0 <= y < qpix.height()):
+            return None
+        return (x, y)
+
     def get_image_numpy(self) -> np.ndarray | None:
         """Return the displayed image as an ``(H, W, 3)`` uint8 RGB numpy array.
 

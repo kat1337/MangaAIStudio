@@ -39,7 +39,7 @@ import numpy as np
 from loguru import logger
 from natsort import natsorted
 from PIL import Image
-from PySide6.QtCore import QRect, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QGuiApplication,
@@ -2087,12 +2087,29 @@ class MainWindow(QMainWindow):
         if base is None:
             return
         base = base.copy()
+
+        def _sample_original_level(gx: int, gy: int) -> int | None:
+            """The dropper sampler: a screen click -> ORIGINAL page level.
+
+            The user report (261102-ifg amendment 2): re-picking must be
+            against the ORIGINAL image, never the live graded preview —
+            sampling the graded canvas chases a moving target. The click
+            maps to a full-res page pixel via the canvas (zoom/pan-proof)
+            and the 5x5 median patch reads from the detached pre-dialog
+            ``base``, so picks are always true original values.
+            """
+            page_xy = self.canvas.page_pixel_at_global(QPoint(gx, gy))
+            if page_xy is None:
+                return None  # missed the page — the dialog ignores the click
+            return image_ops.patch_level(base, page_xy[0], page_xy[1])
+
         dialog = CurvesDialog(
             self,
             page_image=base,
             preview_callback=lambda composed: self.canvas.set_image_from_numpy_preview(
                 composed, capture_original=False
             ),
+            original_level_callback=_sample_original_level,
         )
         if dialog.exec() != QDialog.DialogCode.Accepted:
             # Cancel: restore the pre-dialog image exactly — silently (no

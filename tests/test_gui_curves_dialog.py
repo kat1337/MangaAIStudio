@@ -29,7 +29,7 @@ import numpy as np
 import pytest
 from PIL import Image as PILImage
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QFontInfo, QMouseEvent
+from PySide6.QtGui import QGuiApplication, QFontInfo, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
@@ -93,8 +93,12 @@ def _drag_to(widget: CurveWidget, start_xy, end_xy) -> None:
     QApplication.processEvents()
 
 
-def _make_dialog(qtbot, img=None, callback=None) -> CurvesDialog:
-    dlg = CurvesDialog(page_image=img, preview_callback=callback)
+def _make_dialog(qtbot, img=None, callback=None, sampler=None) -> CurvesDialog:
+    dlg = CurvesDialog(
+        page_image=img,
+        preview_callback=callback,
+        original_level_callback=sampler,
+    )
     qtbot.addWidget(dlg)
     return dlg
 
@@ -872,29 +876,8 @@ def test_curves_cancel_fresh_page_no_baseline_poison(
 
 
 # ===========================================================================
-# quick-261102-ifg — white/black point picker + Auto (color-dialog picks)
+# quick-261102-ifg — white/black point picker + Auto (crosshair overlay)
 # ===========================================================================
-
-
-def _fake_picker(monkeypatch, colors: list) -> list:
-    """Monkeypatch QColorDialog.getColor to hand out preloaded QColors.
-
-    Records every call as (seed, title, options) so tests can pin the
-    inspector-seam options; an exhausted queue returns an invalid QColor
-    (the Cancel path). The real dialog never opens — no modal loop.
-    """
-    from PySide6.QtGui import QColor
-    from PySide6.QtWidgets import QColorDialog
-
-    calls: list = []
-    queue = list(colors)
-
-    def fake(seed, parent, title, options):
-        calls.append((seed, title, options))
-        return queue.pop(0) if queue else QColor()  # empty -> cancel
-
-    monkeypatch.setattr(QColorDialog, "getColor", staticmethod(fake))
-    return calls
 
 
 def _halves_page(h: int, w: int, left: int, right: int) -> np.ndarray:
@@ -905,157 +888,190 @@ def _halves_page(h: int, w: int, left: int, right: int) -> np.ndarray:
     return page
 
 
-@pytest.mark.gui
-def test_pick_opens_the_shared_color_picker_with_screen_eyedropper_options(
-    qtbot, monkeypatch
-) -> None:
-    """Each dropper opens the app's STANDARD color picker — the inspector
-    seam verbatim: QColorDialog with ShowAlphaChannel | DontUseNativeDialog
-    (the non-native Qt dialog is the one carrying the built-in screen
-    eyedropper — the 261102-ifg UX fix: sample the full-size page, not a
-    thumbnail), a gray seed from the last picked value (255/0 defaults),
-    and a title naming the point. The sample lands on the master curve and
-    the B/W readout updates."""
-    from PySide6.QtGui import QColor
-    from PySide6.QtWidgets import QColorDialog
+def _make_pick_dialog(qtbot, page, samples, callback=None):
+    """A dialog whose dropper sampler hands out preloaded ORIGINAL levels.
 
+    The sampler is the MainWindow seam (global click -> ORIGINAL page
+    level); queueing values keeps the dialog headless-testable. An
+    exhausted queue returns None — the off-page/miss path. Clicks seen by
+    the sampler are recorded on ``dlg._sampler_seen`` for assertions.
+    """
+    queue = list(samples)
+    seen: list = []
+
+    def sampler(gx, gy):
+        seen.append((gx, gy))
+        return queue.pop(0) if queue else None
+
+    dlg = _make_dialog(qtbot, img=page, callback=callback, sampler=sampler)
+    dlg._sampler_seen = seen
+    return dlg
+
+
+def _deliver_pick(dlg, kind: str, gx: int = 10, gy: int = 10) -> None:
+    """Arm the dropper (a real button click) and deliver the overlay pick.
+
+    Arming must show the fullscreen crosshair overlay; the delivered
+    GLOBAL click goes through the same handler the overlay's
+    point_picked signal drives, and must close the overlay.
+    """
+    btn = dlg.pick_black_btn if kind == "black" else dlg.pick_white_btn
+    QTest.mouseClick(btn, Qt.MouseButton.LeftButton)
+    assert dlg._pick_overlay is not None, "arming must show the crosshair overlay"
+    dlg._on_overlay_picked(QPoint(gx, gy))
+    assert dlg._pick_overlay is None, "the pick must close the overlay"
+
+
+@pytest.mark.gui
+def test_pick_arms_straight_into_crosshair_and_shows_original(qtbot) -> None:
+    """No intermediate dialog (the 261102-ifg amd-2 user report): arming a
+    dropper IMMEDIATELY shows the fullscreen crosshair overlay over the
+    ORIGINAL page — the preview callback's last frame is the un-graded
+    base — and the delivered sample injects + snaps the canvas back to
+    the graded preview. The dropper buttons are plain (non-checkable)."""
     page = _halves_page(200, 200, 30, 220)
-    calls = _fake_picker(monkeypatch, [QColor(220, 220, 220)])
-    dlg = _make_dialog(qtbot, img=page)
+    calls: list = []
+    dlg = _make_pick_dialog(qtbot, page, [220], callback=calls.append)
+    assert not dlg.pick_white_btn.isCheckable()
 
     QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
-    assert len(calls) == 1
-    _seed, title, options = calls[0]
-    assert "WHITE" in title
-    assert options & QColorDialog.ColorDialogOption.ShowAlphaChannel
-    assert options & QColorDialog.ColorDialogOption.DontUseNativeDialog
-    assert _seed == QColor(255, 255, 255)  # default white seed (no pick yet)
+    overlay = dlg._pick_overlay
+    assert overlay is not None
+    assert overlay.cursor().shape() == Qt.CursorShape.CrossCursor
+    flags = overlay.windowFlags()
+    assert flags & Qt.WindowType.FramelessWindowHint
+    assert flags & Qt.WindowType.WindowStaysOnTopHint
+    # The canvas swapped to the ORIGINAL base while picking.
+    assert np.array_equal(calls[-1], page)
+
+    dlg._on_overlay_picked(QPoint(10, 10))
+    assert dlg._pick_overlay is None
     assert (220, 255) in dlg._channel_points["RGB"]
     assert dlg.pick_readout.text() == "B: —   W: 220"
-
-    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
-    assert len(calls) == 2
-    assert "BLACK" in calls[1][1]
-    assert calls[1][0] == QColor(0, 0, 0)  # default black seed
+    # Graded preview restored: the composed frame differs from the base.
+    assert not np.array_equal(calls[-1], page)
 
 
 @pytest.mark.gui
 def test_pick_black_then_white_injects_interior_master_points_and_fires_preview_once_per_pick(
-    qtbot, monkeypatch
+    qtbot,
 ) -> None:
     """The leveling interaction: Pick Black + a 30 sample -> master
     [(0,0),(30,0),(255,255)]; Pick White + a 220 sample ->
-    [(0,0),(30,0),(220,255),(255,255)] with endpoints intact — exactly ONE
-    preview fire per pick, and the black/white ROW spins still read 0/255
-    (the semantic trap: the rows are endpoint OUTPUTS, untouched by
+    [(0,0),(30,0),(220,255),(255,255)] with endpoints intact — ONE
+    _refresh per pick (the arm fires the base swap directly, the pick
+    fires the single refresh), and the black/white ROW spins still read
+    0/255 (the semantic trap: the rows are endpoint OUTPUTS, untouched by
     picks)."""
-    from PySide6.QtGui import QColor
-
     page = _halves_page(200, 200, 30, 220)
-    _fake_picker(monkeypatch, [QColor(30, 30, 30), QColor(220, 220, 220)])
     calls: list = []
-    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    dlg = _make_pick_dialog(qtbot, page, [30, 220], callback=calls.append)
     baseline = len(calls)  # the constructor's initial refresh
 
-    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _deliver_pick(dlg, "black")
     assert dlg._channel_points["RGB"] == [(0, 0), (30, 0), (255, 255)]
-    assert len(calls) == baseline + 1
+    assert len(calls) == baseline + 2  # base swap (arm) + refresh (pick)
 
-    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    _deliver_pick(dlg, "white")
     assert dlg._channel_points["RGB"] == [(0, 0), (30, 0), (220, 255), (255, 255)]
-    assert len(calls) == baseline + 2  # exactly one fire per pick
+    assert len(calls) == baseline + 4  # exactly arm+refresh per pick
     assert dlg.curve_widget._points[0] == (0, 0)
     assert dlg.curve_widget._points[-1] == (255, 255)
     # The rows are endpoint outputs — picks never touch them.
     assert dlg.black_spin.value() == 0
     assert dlg.white_spin.value() == 255
     assert dlg.pick_readout.text() == "B: 30   W: 220"
+    # The sampler saw the delivered GLOBAL clicks.
+    assert dlg._sampler_seen == [(10, 10), (10, 10)]
 
 
 @pytest.mark.gui
-def test_pick_converts_color_sample_to_luminance_scalar_and_cancel_is_noop(
-    qtbot, monkeypatch
-) -> None:
-    """The fidelity rule for screen sampling: a COLORED sample maps to its
-    gray equivalent via the histogram's 0.299/0.587/0.114 weights (pure red
-    -> 76), and a cancelled picker (an invalid QColor) injects nothing and
-    fires no preview."""
-    from PySide6.QtGui import QColor
+def test_off_page_pick_ignored_and_cancel_restores_graded(qtbot) -> None:
+    """A click that misses the page (sampler None) is IGNORED — no
+    injection, no state change, overlay closed, graded preview restored;
+    Esc on the crosshair cancels the same way (the canvas never stays
+    stuck on the original)."""
+    from manga_ai_studio.core import image_ops
 
-    page = np.full((60, 60, 3), 120, dtype=np.uint8)
-    _fake_picker(monkeypatch, [QColor(255, 0, 0), QColor()])
+    page = _halves_page(200, 200, 30, 220)
     calls: list = []
-    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
-    baseline = len(calls)
+    dlg = _make_pick_dialog(qtbot, page, [], callback=calls.append)  # all misses
+
+    def _composed_now() -> np.ndarray:
+        return image_ops.curves_page(
+            page.copy(),
+            list(dlg._channel_points["RGB"]),
+            {ch: list(dlg._channel_points[ch]) for ch in ("R", "G", "B")},
+        )
 
     QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
-    assert dlg._picked_white_x == 76  # round(0.299 * 255) = 76
-    assert (76, 255) in dlg._channel_points["RGB"]
-    assert len(calls) == baseline + 1
+    assert np.array_equal(calls[-1], page)  # armed: original on canvas
+    dlg._on_overlay_picked(QPoint(500, 500))  # sampler -> None (miss)
+    assert dlg._pick_overlay is None
+    assert dlg._picked_white_x is None
+    assert dlg._channel_points["RGB"] == [(0, 0), (255, 255)]
+    assert np.array_equal(calls[-1], _composed_now())  # graded restored
 
-    # Cancel: invalid color -> refused silently, no state change, no fire.
-    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
-    assert dlg._channel_points["RGB"] == [(0, 0), (76, 255), (255, 255)]
-    assert len(calls) == baseline + 1
+    # Esc cancels: same restore, same no-state-change.
+    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    assert dlg._pick_overlay is not None
+    dlg._on_overlay_cancelled()
+    assert dlg._pick_overlay is None
+    assert dlg._picked_black_x is None
+    assert np.array_equal(calls[-1], _composed_now())
 
 
 @pytest.mark.gui
-def test_inverting_pick_refused(qtbot, monkeypatch) -> None:
+def test_inverting_pick_refused(qtbot) -> None:
     """The refuse-to-invert guard (the darktable precedent — _refresh's
     endpoint clamp does NOT cover interior points, so this guard is
-    load-bearing): a white sample at <= the picked black x is REFUSED — no
-    injection, no preview fire, ``_picked_white_x`` stays None;
-    symmetrically a black sample at >= the picked white x."""
-    from PySide6.QtGui import QColor
-
+    load-bearing): a white sample at <= the picked black x is REFUSED —
+    no injection, ``_picked_white_x`` stays None, and the graded preview
+    is STILL restored (the refusal path refreshes); symmetrically a black
+    sample at >= the picked white x."""
     page = _halves_page(200, 200, 100, 220)
-    _fake_picker(monkeypatch, [QColor(100, 100, 100), QColor(100, 100, 100)])
     calls: list = []
-    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
-    baseline = len(calls)
+    dlg = _make_pick_dialog(qtbot, page, [100, 100], callback=calls.append)
 
-    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _deliver_pick(dlg, "black")
     assert dlg._channel_points["RGB"] == [(0, 0), (100, 0), (255, 255)]
-    fired = len(calls)
-    assert fired == baseline + 1
 
-    # A white sample at 100 (<= black 100): refused.
+    # A white sample at 100 (<= black 100): refused, preview restored.
     QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    fired = len(calls)  # arm fired the base swap
+    dlg._on_overlay_picked(QPoint(10, 10))
     assert dlg._channel_points["RGB"] == [(0, 0), (100, 0), (255, 255)]
     assert dlg._picked_white_x is None
-    assert len(calls) == fired  # no preview fire — the guard returned early
+    assert len(calls) == fired + 1  # the refusal restored the graded frame
 
     # Symmetric: white first at 220, then a black sample at >= 220 refused.
-    _fake_picker(monkeypatch, [QColor(220, 220, 220), QColor(220, 220, 220)])
-    dlg2 = _make_dialog(qtbot, img=page.copy())
-    QTest.mouseClick(dlg2.pick_white_btn, Qt.MouseButton.LeftButton)
+    dlg2 = _make_pick_dialog(qtbot, page.copy(), [220, 220])
+    _deliver_pick(dlg2, "white")
     assert dlg2._channel_points["RGB"] == [(0, 0), (220, 255), (255, 255)]
     QTest.mouseClick(dlg2.pick_black_btn, Qt.MouseButton.LeftButton)
+    dlg2._on_overlay_picked(QPoint(10, 10))
     assert dlg2._channel_points["RGB"] == [(0, 0), (220, 255), (255, 255)]
     assert dlg2._picked_black_x is None
 
 
 @pytest.mark.gui
-def test_repick_updates_same_interior_point_last_wins(qtbot, monkeypatch) -> None:
+def test_repick_updates_same_interior_point_last_wins(qtbot) -> None:
     """A re-pick MOVES the pick point: black at 30 then at 60 leaves ONE
-    interior black point at (60, 0) — no duplicate x — with two preview
-    fires total."""
-    from PySide6.QtGui import QColor
-
+    interior black point at (60, 0) — no duplicate x — with two arm+refresh
+    cycles total."""
     page = _halves_page(200, 200, 30, 60)
-    _fake_picker(monkeypatch, [QColor(30, 30, 30), QColor(60, 60, 60)])
     calls: list = []
-    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    dlg = _make_pick_dialog(qtbot, page, [30, 60], callback=calls.append)
     baseline = len(calls)
 
-    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _deliver_pick(dlg, "black")
     assert dlg._channel_points["RGB"] == [(0, 0), (30, 0), (255, 255)]
-    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _deliver_pick(dlg, "black")
     master = dlg._channel_points["RGB"]
     assert (60, 0) in master
     interior = [p for p in master if p[0] not in (0, 255)]
     assert interior == [(60, 0)]  # ONE interior point, no duplicate x
-    assert len(calls) == baseline + 2
+    assert len(calls) == baseline + 4  # arm+refresh per pick
 
 
 @pytest.mark.gui
@@ -1092,37 +1108,43 @@ def test_auto_button_injects_percentile_points_from_precomputed_histogram(
 
 
 @pytest.mark.gui
-def test_pick_and_auto_inert_without_page_image(qtbot) -> None:
-    """Bare-ctor law: with no page image the controls still exist, the
-    droppers AND Auto are disabled at birth, and the handlers are no-ops
-    (no crash, no dialog, no state change)."""
-    dlg = _make_dialog(qtbot)  # no img
+def test_pick_and_auto_inert_without_page_or_sampler(qtbot) -> None:
+    """Bare-ctor law: with no page image OR no sampler callback the
+    controls still exist, the droppers AND Auto are disabled at birth,
+    and the handlers are no-ops (no crash, no overlay)."""
+    dlg = _make_dialog(qtbot)  # no img, no sampler
     assert dlg.pick_white_btn is not None and dlg.pick_black_btn is not None
     assert not dlg.pick_white_btn.isEnabled()
     assert not dlg.pick_black_btn.isEnabled()
     assert not dlg.auto_btn.isEnabled()
     master_before = list(dlg._channel_points["RGB"])
 
-    dlg._pick_from_dialog("white")  # no page -> no-op (no dialog opens)
+    dlg._arm_pick("white")  # no page/sampler -> no-op (no overlay)
     dlg._on_auto()  # no histogram -> no-op
+    assert dlg._pick_overlay is None
     assert dlg._channel_points["RGB"] == master_before == [(0, 0), (255, 255)]
+
+    # A page WITHOUT the sampler (headless/legacy caller) keeps the
+    # droppers disabled — the pick needs the original-value seam.
+    dlg2 = _make_dialog(qtbot, img=_halves_page(60, 60, 30, 220))
+    assert not dlg2.pick_white_btn.isEnabled()
+    assert not dlg2.pick_black_btn.isEnabled()
+    dlg2._arm_pick("black")
+    assert dlg2._pick_overlay is None
 
 
 @pytest.mark.gui
-def test_pick_forces_rgb_master_channel(qtbot, monkeypatch) -> None:
+def test_pick_forces_rgb_master_channel(qtbot) -> None:
     """Picks land on the RGB MASTER regardless of the viewed channel: with
     R selected, a black pick switches ``_current_channel`` back to RGB,
     injects into ``_channel_points['RGB']``, and leaves the per-channel
     lists at their untouched diagonals (locked 'RGB master only')."""
-    from PySide6.QtGui import QColor
-
     page = _halves_page(200, 200, 30, 220)
-    _fake_picker(monkeypatch, [QColor(30, 30, 30)])
-    dlg = _make_dialog(qtbot, img=page)
+    dlg = _make_pick_dialog(qtbot, page, [30])
     QTest.mouseClick(dlg.channel_buttons["R"], Qt.MouseButton.LeftButton)
     assert dlg._current_channel == "R"
 
-    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
+    _deliver_pick(dlg, "black")
 
     assert dlg._current_channel == "RGB"
     assert dlg.channel_buttons["RGB"].isChecked()
@@ -1133,23 +1155,19 @@ def test_pick_forces_rgb_master_channel(qtbot, monkeypatch) -> None:
 
 @pytest.mark.gui
 def test_apply_after_picks_carries_interior_points_in_result_values(
-    qtbot, monkeypatch
+    qtbot,
 ) -> None:
     """Apply after picks: ``result_values[0]`` carries the interior master
     points as a DETACHED copy with the per-channel dicts untouched; Cancel
     on a second dialog leaves ``result_values`` at the untouched default
-    (``main_window._on_curves`` consumes the payload opaquely — zero
-    changes there)."""
-    from PySide6.QtGui import QColor
-
+    (``main_window._on_curves`` consumes the payload opaquely)."""
     page = _halves_page(200, 200, 30, 220)
-    _fake_picker(monkeypatch, [QColor(30, 30, 30), QColor(220, 220, 220)])
-    dlg = _make_dialog(qtbot, img=page)
-    QTest.mouseClick(dlg.pick_black_btn, Qt.MouseButton.LeftButton)
-    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    dlg = _make_pick_dialog(qtbot, page, [30, 220])
+    _deliver_pick(dlg, "black")
+    _deliver_pick(dlg, "white")
 
     accepted: list = []
-    monkeypatch.setattr(dlg, "accept", lambda: accepted.append(True))
+    dlg.accept = lambda: accepted.append(True)  # type: ignore[method-assign]
     QTest.mouseClick(dlg.apply_btn, Qt.MouseButton.LeftButton)
     assert accepted == [True]
     master, channels = dlg.result_values
@@ -1158,7 +1176,52 @@ def test_apply_after_picks_carries_interior_points_in_result_values(
     assert master is not dlg._channel_points["RGB"]  # detached copy
 
     # Cancel on a second dialog: result_values stays the untouched default.
-    dlg2 = _make_dialog(qtbot, img=page.copy())
+    dlg2 = _make_pick_dialog(qtbot, page.copy(), [30])
     QTest.mouseClick(dlg2.cancel_btn, Qt.MouseButton.LeftButton)
     assert dlg2.result() == QDialog.DialogCode.Rejected
     assert dlg2.result_values[0] == [(0, 0), (255, 255)]
+
+
+@pytest.mark.gui
+def test_dialog_close_while_armed_drops_the_overlay(qtbot) -> None:
+    """The finished law: closing the dialog while a dropper is armed must
+    drop the fullscreen overlay — nothing deferred outlives the dialog
+    (the MainWindow's Cancel/Apply paths restore the canvas themselves)."""
+    page = _halves_page(200, 200, 30, 220)
+    dlg = _make_pick_dialog(qtbot, page, [220])
+    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    assert dlg._pick_overlay is not None
+    dlg.reject()  # finished fires -> the cleanup runs
+    assert dlg._pick_overlay is None
+    assert dlg._pick_kind is None
+
+
+@pytest.mark.gui
+def test_level_pick_overlay_click_and_esc(qtbot) -> None:
+    """The overlay widget contract: a left click emits point_picked with a
+    GLOBAL position on release and closes; Esc emits cancelled and closes.
+    No pixels are grabbed here (T-QG-01 — mapping lives with the caller)."""
+    from manga_ai_studio.gui.curves_dialog import _LevelPickOverlay
+
+    screen = QGuiApplication.primaryScreen()
+    assert screen is not None
+    overlay = _LevelPickOverlay(screen, "white")
+    qtbot.addWidget(overlay)
+    picked: list = []
+    cancelled: list = []
+    overlay.point_picked.connect(lambda pos: picked.append(pos))
+    overlay.cancelled.connect(lambda: cancelled.append(True))
+
+    QTest.mouseClick(
+        overlay,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+        QPoint(50, 60),
+    )
+    assert len(picked) == 1
+    assert isinstance(picked[0], QPoint)
+    assert not cancelled
+
+    QTest.keyClick(overlay, Qt.Key.Key_Escape)
+    assert cancelled == [True]
+    assert len(picked) == 1  # no double emission

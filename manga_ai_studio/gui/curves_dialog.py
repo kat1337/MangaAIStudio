@@ -22,23 +22,36 @@ is cross-clamped (black max = white−1, white min = black+1; T-05-07
 discipline) in ONE ``_updating``-guarded pass.
 
 The level-pick row (quick-261102-ifg) rides the same single driver: a Pick
-White / Pick Black click opens the app's standard color picker (the inspector
-seam — ``QColorDialog`` with ``DontUseNativeDialog``, whose built-in screen
-eyedropper samples the full-size page behind this dialog); the picked color's
-luminance (0.299/0.587/0.114 — the histogram's x-space) and the Auto button's
-percentile points from the precomputed histogram inject interior master
-points through ``CurveWidget._add_point`` and fire ``_refresh`` exactly ONCE.
+White / Pick Black click arms a fullscreen CROSSHAIR overlay straight away
+(no intermediate dialog) while the canvas swaps to the ORIGINAL page —
+picks always sample true pre-Curves values through the caller's
+``original_level_callback`` (screen click -> full-res page pixel); the
+injected interior point (and the Auto button's percentile points from the
+precomputed histogram) fire ``_refresh`` exactly ONCE, snapping the canvas
+back to the graded preview.
 """
 from __future__ import annotations
 
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import (
+    QPoint,
+    QPointF,
+    QRectF,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QColorDialog,
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
@@ -382,6 +395,100 @@ class CurveWidget(QWidget):
         super().keyPressEvent(event)
 
 
+class _LevelPickOverlay(QWidget):
+    """Fullscreen single-click level-pick overlay (quick-261102-ifg amd 2).
+
+    The ``ScreenGrabOverlay`` discipline (ocr_grab.py) reduced to a point
+    pick: a frameless, always-on-top translucent ``Qt.Tool`` window over
+    one screen, CrossCursor, plain ``show()`` — NEVER a modal ``exec()``.
+    Parenting to the (modal) dialog exempts it from the dialog's modality,
+    so it can sit over the canvas. The 1/255-alpha hit-test fill makes
+    every pixel clickable on Windows (per-pixel layered-window
+    hit-testing); the screen stays fully readable — the canvas behind
+    shows the ORIGINAL page (the dialog swaps the preview on arming). A
+    left click emits :attr:`point_picked` with the GLOBAL position on
+    RELEASE (press-aim, release-commit); Esc or right-click emits
+    :attr:`cancelled`; both close. The overlay NEVER samples pixels —
+    mapping and the original-value read live with the caller (T-QG-01).
+    """
+
+    point_picked = Signal(QPoint)
+    cancelled = Signal()
+
+    def __init__(self, screen, kind: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._kind = kind  # "white"/"black" — hint text only
+        self._pressed_at: QPoint | None = None
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setGeometry(screen.geometry())
+
+    # -------------------------------------------------------------- events
+    def showEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        """Take focus the moment the overlay appears so Esc works."""
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        super().showEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed_at = event.globalPosition().toPoint()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self._pressed_at = None
+            self.cancelled.emit()
+            self.close()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._pressed_at is not None
+        ):
+            self._pressed_at = None
+            self.point_picked.emit(event.globalPosition().toPoint())
+            self.close()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        if event.key() == Qt.Key.Key_Escape:
+            self._pressed_at = None
+            self.cancelled.emit()
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # --------------------------------------------------------------- paint
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        """The invisible hit-test anchor + a one-line hint chip on top.
+
+        Palette tokens only (#0b0b0e chip / #e8e8ea text — the CurveWidget
+        plot colors); the accent stays reserved for the curve + handles.
+        """
+        painter = QPainter(self)
+        try:
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
+            word = "WHITE" if self._kind == "white" else "BLACK"
+            text = f"Click the {word} point on the ORIGINAL page — Esc cancels"
+            chip = QRectF(0, 24, self.width(), 30)
+            painter.fillRect(chip, QColor(11, 11, 14, 220))
+            painter.setPen(QColor("#e8e8ea"))
+            painter.drawText(chip, Qt.AlignmentFlag.AlignCenter, text)
+        finally:
+            painter.end()
+
+
 class CurvesDialog(QDialog):
     """Collector + preview driver for the Curves flow (D-01…D-08, PROJ-04).
 
@@ -399,16 +506,18 @@ class CurvesDialog(QDialog):
     for the MainWindow (plan 06-05 ``_on_curves``).
 
     The level-pick row (quick-261102-ifg) — Pick White / Pick Black droppers
-    + Auto — follows the same law: each dropper opens the app's standard
-    color picker (the inspector seam: QColorDialog with DontUseNativeDialog,
-    whose built-in screen eyedropper samples the full-size page on the
-    canvas behind this modal dialog); the picked color's luminance scalar
-    and Auto's percentile points inject interior RGB-master points via
-    ``CurveWidget._add_point`` (last-wins, re-picks move the point) and
-    fire ``_refresh`` exactly ONCE; the black/white ROW spins are endpoint
-    OUTPUTS and are never driven by picks. Auto reads the precomputed
-    D-08 histogram via ``image_ops.auto_levels_points`` without ever
-    recomputing it.
+    + Auto — follows the same law: each dropper arms the fullscreen
+    crosshair overlay straight away (no intermediate dialog) and swaps the
+    canvas preview to the ORIGINAL page, so picks are aimed and SAMPLED
+    against true pre-Curves values (the caller's
+    ``original_level_callback`` maps the screen click to a full-res page
+    pixel); the sample and Auto's percentile points inject interior
+    RGB-master points via ``CurveWidget._add_point`` (last-wins, re-picks
+    move the point) and fire ``_refresh`` exactly ONCE — snapping the
+    canvas back to the graded preview; the black/white ROW spins are
+    endpoint OUTPUTS and are never driven by picks. Auto reads the
+    precomputed D-08 histogram via ``image_ops.auto_levels_points``
+    without ever recomputing it.
     """
 
     # Gamma log-slider mapping (UI-SPEC surface 30 range 0.10..4.00) — the
@@ -438,6 +547,7 @@ class CurvesDialog(QDialog):
         parent=None,
         page_image=None,
         preview_callback=None,
+        original_level_callback=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Curves")
@@ -448,6 +558,11 @@ class CurvesDialog(QDialog):
         # preview composes from this base only (Pitfall 2/9).
         self._page_image = page_image
         self.preview_callback = preview_callback
+        # The dropper seam (261102-ifg amd 2): global screen click ->
+        # ORIGINAL page level (int) or None off-page. Provided by the
+        # MainWindow; picks sample true pre-Curves values, never the
+        # graded preview.
+        self._original_level_callback = original_level_callback
         self._updating = False
         # True while _refresh back-maps the gamma spin (display mirror) —
         # suppresses the forward gamma handler so a back-map never
@@ -456,9 +571,12 @@ class CurvesDialog(QDialog):
         self._selected = 0
         self._current_channel = "RGB"
         # Level-pick state (quick-261102-ifg): the last picked input values
-        # (None until first pick) — the guard state + the readout source.
+        # (None until first pick) — the guard state + the readout source —
+        # plus the armed dropper kind and its fullscreen overlay.
         self._picked_black_x: int | None = None
         self._picked_white_x: int | None = None
+        self._pick_kind: str | None = None
+        self._pick_overlay: _LevelPickOverlay | None = None
         # D-08: per-channel histograms computed ONCE at open from a detached
         # copy of the page image (Pitfall 2/5) — never recomputed while
         # editing. Master = luminance, R/G/B = the plane (A7).
@@ -550,28 +668,28 @@ class CurvesDialog(QDialog):
         root.addLayout(form)
 
         # ---- level-pick row (quick-261102-ifg): droppers + Auto + readout
-        # Each dropper opens the app's standard color picker (the inspector
-        # seam: QColorDialog with DontUseNativeDialog, whose built-in screen
-        # eyedropper samples the full-size page behind this dialog); the
-        # picked color's luminance (0.299/0.587/0.114 — the histogram's
-        # x-space) becomes the interior master point. The small readout
-        # label shows the picked values; droppers are disabled without a
-        # page, Auto when there is no precomputed RGB histogram. All ride
-        # the existing QSS blocks — zero new QSS rules.
-        has_page = page_image is not None
+        # Each dropper arms the fullscreen crosshair overlay STRAIGHT AWAY
+        # (no intermediate dialog — 261102-ifg amd 2) while the canvas
+        # swaps to the ORIGINAL page; the sample rides
+        # original_level_callback (screen click -> full-res ORIGINAL page
+        # pixel). The small readout label shows the picked values; the
+        # droppers need BOTH a page and the sampler callback, Auto the
+        # precomputed RGB histogram. All ride the existing QSS blocks —
+        # zero new QSS rules.
+        pick_ready = page_image is not None and original_level_callback is not None
         self.pick_white_btn = QToolButton(self)
         self.pick_white_btn.setText("Pick White")
-        self.pick_white_btn.setEnabled(has_page)
+        self.pick_white_btn.setEnabled(pick_ready)
         self.pick_white_btn.setToolTip(
-            "Open the color picker, then sample the whitest page point "
-            "with its screen eyedropper."
+            "Sample the whitest point of the ORIGINAL page with the "
+            "screen crosshair."
         )
         self.pick_black_btn = QToolButton(self)
         self.pick_black_btn.setText("Pick Black")
-        self.pick_black_btn.setEnabled(has_page)
+        self.pick_black_btn.setEnabled(pick_ready)
         self.pick_black_btn.setToolTip(
-            "Open the color picker, then sample the blackest page point "
-            "with its screen eyedropper."
+            "Sample the blackest point of the ORIGINAL page with the "
+            "screen crosshair."
         )
         self.auto_btn = QPushButton("Auto", self)
         self.auto_btn.setToolTip(
@@ -664,14 +782,20 @@ class CurvesDialog(QDialog):
         # clicked channel's points + histogram load into the widget.
         self.channel_group.buttonClicked.connect(self._on_channel_clicked)
 
-        # Level picks (quick-261102-ifg): each dropper opens the shared
-        # color-picker dialog (its screen eyedropper samples the page at
-        # full canvas size); Auto derives (b, w) from the precomputed RGB
-        # histogram. Only an accepted pick or an Auto click fires
-        # _refresh, exactly once each.
-        self.pick_white_btn.clicked.connect(self._pick_from_dialog_white)
-        self.pick_black_btn.clicked.connect(self._pick_from_dialog_black)
+        # Level picks (quick-261102-ifg): each dropper arms the fullscreen
+        # crosshair overlay (canvas -> ORIGINAL while armed); Auto derives
+        # (b, w) from the precomputed RGB histogram. Only an accepted pick
+        # or an Auto click fires _refresh, exactly once each; a close
+        # while armed drops the overlay (no deferred work outlives the
+        # dialog — the finished law).
+        self.pick_white_btn.clicked.connect(
+            lambda checked=False: self._arm_pick("white")
+        )
+        self.pick_black_btn.clicked.connect(
+            lambda checked=False: self._arm_pick("black")
+        )
         self.auto_btn.clicked.connect(self._on_auto)
+        self.finished.connect(self._on_finished_end_pick)
 
         # Apply the initial state once: clamps + preview with the defaults.
         self._refresh()
@@ -823,61 +947,77 @@ class CurvesDialog(QDialog):
                 del pts[i]
                 break
 
-    def _pick_from_dialog_white(self) -> None:
-        """Pick White button -> the shared color-picker dialog."""
-        self._pick_from_dialog("white")
+    def _arm_pick(self, kind: str) -> None:
+        """Arm a dropper: straight to the crosshair, ORIGINAL on canvas.
 
-    def _pick_from_dialog_black(self) -> None:
-        """Pick Black button -> the shared color-picker dialog."""
-        self._pick_from_dialog("black")
-
-    def _pick_from_dialog(self, kind: str) -> None:
-        """Open the standard color picker and sample a level point.
-
-        The inspector seam verbatim (``QColorDialog.getColor`` with
-        ``ShowAlphaChannel | DontUseNativeDialog``): the non-native Qt
-        dialog carries the built-in SCREEN EYEDROPPER, which hides the
-        picker and samples any pixel on screen — the user picks off the
-        full-size page on the canvas behind this dialog (which shows the
-        live preview), not a downscaled thumbnail (the 261102-ifg UX fix).
-        Cancel (an invalid color) is a no-op. The accepted color converts
-        to the luminance scalar with the SAME 0.299/0.587/0.114 float64
-        weights as the histogram (pick values live in the curve's
-        x-space); a colored sample maps to its gray equivalent. NOTE: the
-        screen eyedropper reads the DISPLAYED canvas at its current zoom —
-        sample flat paper/ink interiors (single-pixel read, the canonical
-        Photoshop/GIMP dropper behavior; re-picking is one click).
+        No intermediate dialog (the 261102-ifg amd-2 user report): the
+        fullscreen overlay appears immediately with a crosshair, and the
+        canvas behind swaps to the ORIGINAL pre-Curves page — what the
+        user SEES and what the sampler READS agree, so re-picking refines
+        against stable values instead of chasing the graded preview. The
+        graded preview snaps back via ``_refresh`` on pick, miss, refuse,
+        or cancel.
         """
-        if self._page_image is None:
+        if self._page_image is None or self._original_level_callback is None:
             return
-        word = "WHITE" if kind == "white" else "BLACK"
-        seed_v = self._picked_white_x if kind == "white" else self._picked_black_x
-        seed_gray = seed_v if seed_v is not None else (255 if kind == "white" else 0)
-        color = QColorDialog.getColor(
-            QColor(seed_gray, seed_gray, seed_gray),
-            self,
-            f"Pick the {word} point — sample the page with the eyedropper",
-            QColorDialog.ColorDialogOption.ShowAlphaChannel
-            | QColorDialog.ColorDialogOption.DontUseNativeDialog,
-        )
-        if not color.isValid():
-            return  # cancelled — no injection, no refresh
-        v = int(
-            min(
-                255,
-                max(
-                    0,
-                    round(
-                        0.299 * color.red()
-                        + 0.587 * color.green()
-                        + 0.114 * color.blue()
-                    ),
-                ),
-            )
-        )
-        self._apply_level_pick(kind, v)
+        if self._pick_overlay is not None:
+            return  # already armed — the overlay owns the screen
+        self._pick_kind = kind
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        self._pick_overlay = _LevelPickOverlay(screen, kind, self)
+        self._pick_overlay.point_picked.connect(self._on_overlay_picked)
+        self._pick_overlay.cancelled.connect(self._on_overlay_cancelled)
+        self._pick_overlay.show()
+        # ONE refresh: _preview sees the armed state and sends the
+        # ORIGINAL base (the single-driver law holds — arming adds no
+        # second preview_callback site).
+        self._refresh()
 
-    def _apply_level_pick(self, kind: str, v: int) -> None:
+    def _close_pick_overlay(self) -> None:
+        """Drop the overlay (idempotent); callers clear ``_pick_kind``."""
+        overlay = self._pick_overlay
+        self._pick_overlay = None
+        if overlay is not None:
+            overlay.close()
+            overlay.deleteLater()
+
+    def _on_overlay_picked(self, global_pos) -> None:
+        """A click landed: sample the ORIGINAL page, inject, restore.
+
+        The sampler (``_original_level_callback``) maps the global click
+        to a full-res page pixel on the ORIGINAL image and returns its
+        level; None means the click missed the page — the graded preview
+        is restored and the pick stays armed-free with no state change.
+        A refused (inverting) sample also restores the preview — the
+        canvas never stays stuck on the original.
+        """
+        kind = self._pick_kind
+        self._pick_kind = None
+        self._close_pick_overlay()
+        if kind is None or self._original_level_callback is None:
+            self._refresh()
+            return
+        v = self._original_level_callback(global_pos.x(), global_pos.y())
+        if v is None:
+            self._refresh()  # missed the page — graded preview back, no state
+            return
+        if not self._apply_level_pick(kind, v):
+            self._refresh()  # refused — still restore the graded preview
+
+    def _on_overlay_cancelled(self) -> None:
+        """Esc / right-click: no state change, graded preview back."""
+        self._pick_kind = None
+        self._close_pick_overlay()
+        self._refresh()
+
+    def _on_finished_end_pick(self) -> None:
+        """The finished law: no deferred work outlives the dialog — a
+        close while armed just drops the overlay (the MainWindow's
+        Cancel/Apply paths restore the canvas themselves)."""
+        self._pick_kind = None
+        self._close_pick_overlay()
+
+    def _apply_level_pick(self, kind: str, v: int) -> bool:
         """The picked value is an INPUT level: black -> (v, 0), white ->
         (v, 255) — never a black/white row edit (those rows drive the
         endpoint OUTPUTS). The refuse-to-invert guard (the darktable
@@ -888,15 +1028,16 @@ class CurvesDialog(QDialog):
         documented: v == 0 rewrites (0, 0) and v == 255 rewrites
         (255, 255) — the endpoint VALUES are unchanged. ONE ``_refresh()``
         per accepted pick (the single preview driver; the rows resync
-        themselves from the endpoints).
+        themselves from the endpoints). Returns whether the pick was
+        accepted (callers restore the graded preview on refusal).
         """
         if kind == "white":
             if self._picked_black_x is not None and v <= self._picked_black_x:
-                return  # refuse to invert
+                return False  # refuse to invert
             prev, y = self._picked_white_x, 255
         else:
             if self._picked_white_x is not None and v >= self._picked_white_x:
-                return  # refuse to invert
+                return False  # refuse to invert
             prev, y = self._picked_black_x, 0
         self._force_rgb_master()
         self._remove_pick_point(prev)
@@ -907,6 +1048,7 @@ class CurvesDialog(QDialog):
             self._picked_white_x = v
         self._update_pick_readout()
         self._refresh()
+        return True
 
     def _update_pick_readout(self) -> None:
         """Sync the 'B: … W: …' helper label from the picked values."""
@@ -1030,15 +1172,26 @@ class CurvesDialog(QDialog):
         change funnels through ``_refresh`` into here (Task 3 gate). The
         composition is ``image_ops.curves_page`` (A1: per-channel LUTs
         applied after the master). No image, no callback -> no-op.
+
+        While a dropper is armed (quick-261102-ifg amd 2) the frame is the
+        ORIGINAL base instead: picks are aimed and sampled against
+        pre-Curves values (what the user sees and what the sampler reads
+        agree). Any refresh while armed re-sends the base; the pick,
+        miss, refusal, or cancel closes the overlay first, so the next
+        refresh snaps the canvas back to the graded preview.
         """
         if self._page_image is None or self.preview_callback is None:
             return
-        composed = image_ops.curves_page(
-            self._page_image,
-            self._channel_points["RGB"],
-            {ch: self._channel_points[ch] for ch in ("R", "G", "B")},
-        )
-        self.preview_callback(composed)
+        if self._pick_overlay is not None:
+            # Armed: the frame is the ORIGINAL base (see docstring).
+            frame = self._page_image.copy()
+        else:
+            frame = image_ops.curves_page(
+                self._page_image,
+                self._channel_points["RGB"],
+                {ch: self._channel_points[ch] for ch in ("R", "G", "B")},
+            )
+        self.preview_callback(frame)
 
     def _on_apply(self) -> None:
         """Store the collected curve state and accept (no mutation here)."""
