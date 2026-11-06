@@ -1241,3 +1241,214 @@ def test_level_pick_overlay_click_and_esc(qtbot) -> None:
     QTest.keyClick(overlay, Qt.Key.Key_Escape)
     assert cancelled == [True]
     assert len(picked) == 1  # no double emission
+
+
+# ===========================================================================
+# quick-261104-nar — grayscale prep toggle (working image + histograms +
+# preview + dropper coherence, result_gray carrier)
+# ===========================================================================
+
+
+@pytest.mark.gui
+def test_gray_toggle_converts_work_image_and_recomputes_histograms(qtbot) -> None:
+    """Toggling gray ON converts the working image ONCE (the one-time
+    ``to_grayscale`` of the detached base — never per-frame), recomputes
+    ALL FOUR histograms from the gray image (R == G == B planes after
+    conversion), points the curve widget at the recomputed current-channel
+    histogram, and leaves the ORIGINAL base byte-untouched (it stays the
+    undo/restore source)."""
+    from manga_ai_studio.core import image_ops
+
+    page = _make_image((30, 24))
+    before = page.copy()
+    dlg = _make_dialog(qtbot, img=page)
+    assert dlg._work_image is dlg._page_image  # off: identity, no copy churn
+
+    dlg.gray_check.setChecked(True)
+
+    expected_gray = image_ops.to_grayscale(page, "luminance")
+    assert np.array_equal(dlg._work_image, expected_gray)
+    # The base is never converted in place.
+    assert np.array_equal(dlg._page_image, before)
+    assert np.array_equal(page, before)
+    # All four histograms recomputed from the gray image.
+    expected_hists = dlg._compute_histograms(expected_gray.copy())
+    for ch in ("RGB", "R", "G", "B"):
+        assert np.array_equal(dlg._histograms[ch], expected_hists[ch])
+    assert dlg.curve_widget._histogram is dlg._histograms[dlg._current_channel]
+    # R == G == B after conversion: the plane hists equal the luminance hist.
+    assert np.array_equal(dlg._histograms["R"], dlg._histograms["G"])
+    assert np.array_equal(dlg._histograms["G"], dlg._histograms["B"])
+
+    # Toggling OFF restores the base as the work image + recomputes again.
+    dlg.gray_check.setChecked(False)
+    assert dlg._work_image is dlg._page_image
+    assert np.array_equal(
+        dlg._histograms["RGB"], dlg._compute_histograms(page.copy())["RGB"]
+    )
+
+
+@pytest.mark.gui
+def test_gray_toggle_fires_preview_exactly_once(qtbot) -> None:
+    """The single-driver law holds on the gray path: ONE preview fire per
+    toggle (the toggle funnels through the ONE ``_refresh`` — no second
+    ``preview_callback`` site appears)."""
+    page = _make_image((20, 18))
+    calls: list = []
+    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    baseline = len(calls)  # the ctor's initial refresh
+
+    dlg.gray_check.setChecked(True)
+    assert len(calls) == baseline + 1
+    dlg.gray_check.setChecked(False)
+    assert len(calls) == baseline + 2
+    # The gray-ON frame is the composed GRAY image, not the color base.
+    dlg.gray_check.setChecked(True)
+    assert len(calls) == baseline + 3
+
+
+@pytest.mark.gui
+def test_gray_mode_change_reconverts_work_image_per_mode(qtbot) -> None:
+    """Each mode-combo change re-converts the working image ONCE with that
+    mode (Luminance / R / G / B) and fires exactly one preview."""
+    from manga_ai_studio.core import image_ops
+
+    page = _make_image((22, 16))
+    calls: list = []
+    dlg = _make_dialog(qtbot, img=page, callback=calls.append)
+    dlg.gray_check.setChecked(True)
+    baseline = len(calls)
+
+    # Index 0 (Luminance) is already current — a no-op re-select fires
+    # nothing (Qt never re-emits an identical index); cycle R->G->B->0.
+    cycle = ((1, "R"), (2, "G"), (3, "B"), (0, "luminance"))
+    for n, (i, mode) in enumerate(cycle):
+        dlg.gray_mode_combo.setCurrentIndex(i)
+        assert dlg._gray_mode == mode
+        assert np.array_equal(
+            dlg._work_image, image_ops.to_grayscale(page, mode)
+        ), f"mode {mode} must reconvert the work image"
+        assert len(calls) == baseline + 1 + n  # exactly one fire per change
+
+
+@pytest.mark.gui
+def test_dropper_passes_gray_mode_third_arg_when_on(qtbot) -> None:
+    """Dropper coherence (locked D-4): gray ON -> the sampler receives the
+    mode as a 3rd argument (the caller forwards it to
+    ``patch_level(channel=...)``); gray OFF -> the legacy 2-arg form (the
+    existing sampler stubs keep working)."""
+    page = _halves_page(60, 60, 30, 220)
+    seen: list = []
+
+    def sampler(*args):
+        seen.append(args)
+        return 40
+
+    dlg = _make_dialog(qtbot, img=page, sampler=sampler)
+    # OFF: the legacy 2-arg call.
+    _deliver_pick(dlg, "black", gx=11, gy=12)
+    assert seen == [(11, 12)]
+
+    dlg.gray_check.setChecked(True)
+    _deliver_pick(dlg, "black", gx=13, gy=14)
+    assert seen[-1] == (13, 14, "luminance")
+
+    dlg.gray_mode_combo.setCurrentIndex(2)  # "G"
+    _deliver_pick(dlg, "black", gx=15, gy=16)
+    assert seen[-1] == (15, 16, "G")
+
+
+@pytest.mark.gui
+def test_armed_preview_sends_gray_base_when_gray_on(qtbot) -> None:
+    """While a dropper is armed AND gray is on, the preview frame is the
+    GRAY-converted base (picks aim at what they sample — locked D-4), and
+    the delivered pick snaps the canvas back to the curve composed FROM
+    the gray working image."""
+    from manga_ai_studio.core import image_ops
+
+    page = _make_image((40, 30))  # has chroma — gray differs from base
+    calls: list = []
+    seen: list = []
+
+    def sampler(*args):
+        seen.append(args)
+        return 200
+
+    dlg = _make_dialog(qtbot, img=page, callback=calls.append, sampler=sampler)
+    dlg.gray_check.setChecked(True)
+    dlg.gray_mode_combo.setCurrentIndex(1)  # "R"
+    gray_r = image_ops.to_grayscale(page, "R")
+    assert np.array_equal(dlg._work_image, gray_r)
+
+    QTest.mouseClick(dlg.pick_white_btn, Qt.MouseButton.LeftButton)
+    assert dlg._pick_overlay is not None
+    # Armed frame = the GRAY working image, not the color base.
+    assert np.array_equal(calls[-1], gray_r)
+    assert not np.array_equal(calls[-1], page)
+
+    dlg._on_overlay_picked(QPoint(10, 10))
+    assert dlg._pick_overlay is None
+    # Graded preview restored — composed from the gray work image.
+    expected = image_ops.curves_page(
+        gray_r.copy(),
+        list(dlg._channel_points["RGB"]),
+        {ch: list(dlg._channel_points[ch]) for ch in ("R", "G", "B")},
+    )
+    assert np.array_equal(calls[-1], expected)
+    assert seen[-1] == (10, 10, "R")  # sampled in the same mode
+
+
+@pytest.mark.gui
+def test_apply_stores_result_gray_and_keeps_result_values_shape(qtbot) -> None:
+    """Apply stores ``result_gray = (enabled, mode)`` ADDITIVELY —
+    ``result_values`` keeps its exact 2-tuple (master list + per-channel
+    dict) shape for the MainWindow apply path."""
+    page = _halves_page(80, 60, 30, 220)
+    dlg = _make_dialog(qtbot, img=page)
+
+    accepted: list = []
+    dlg.accept = lambda: accepted.append(True)  # type: ignore[method-assign]
+    QTest.mouseClick(dlg.apply_btn, Qt.MouseButton.LeftButton)
+    assert accepted == [True]
+    assert dlg.result_gray == (False, "luminance")
+    master, channels = dlg.result_values  # 2-tuple unpack still holds
+    assert isinstance(master, list)
+    assert set(channels.keys()) == {"RGB", "R", "G", "B"}
+
+    dlg2 = _make_dialog(qtbot, img=page.copy())
+    dlg2.gray_check.setChecked(True)
+    dlg2.gray_mode_combo.setCurrentIndex(3)  # "B"
+    dlg2.accept = lambda: None  # type: ignore[method-assign]
+    QTest.mouseClick(dlg2.apply_btn, Qt.MouseButton.LeftButton)
+    assert dlg2.result_gray == (True, "B")
+    m2, c2 = dlg2.result_values
+    assert isinstance(m2, list) and set(c2.keys()) == {"RGB", "R", "G", "B"}
+
+
+@pytest.mark.gui
+def test_gray_defaults_off_and_bare_dialog_inert(qtbot) -> None:
+    """Defaults: gray OFF, mode combo disabled while unchecked,
+    ``result_gray == (False, "luminance")``, ``batch_requested`` False; a
+    bare ``CurvesDialog()`` (no page) keeps the checkbox disabled and the
+    toggle handler is a no-op (no crash, no conversion)."""
+    page = _make_image((20, 20))
+    dlg = _make_dialog(qtbot, img=page)
+    assert dlg.gray_check.isChecked() is False
+    assert not dlg.gray_mode_combo.isEnabled()
+    assert dlg._gray_enabled is False
+    assert dlg._gray_mode == "luminance"
+    assert dlg.result_gray == (False, "luminance")
+    assert dlg.batch_requested is False
+    # Checking enables the combo; unchecking disables it again.
+    dlg.gray_check.setChecked(True)
+    assert dlg.gray_mode_combo.isEnabled()
+    dlg.gray_check.setChecked(False)
+    assert not dlg.gray_mode_combo.isEnabled()
+
+    # Bare dialog: no page -> the toggle stays disabled + inert.
+    bare = _make_dialog(qtbot)
+    assert not bare.gray_check.isEnabled()
+    assert not bare.gray_mode_combo.isEnabled()
+    bare._on_gray_toggled(True)  # must not crash
+    assert bare._work_image is None
+    assert bare._histograms["RGB"] is None

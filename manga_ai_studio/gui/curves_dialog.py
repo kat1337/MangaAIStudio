@@ -29,6 +29,15 @@ picks always sample true pre-Curves values through the caller's
 injected interior point (and the Auto button's percentile points from the
 precomputed histogram) fire ``_refresh`` exactly ONCE, snapping the canvas
 back to the graded preview.
+
+Grayscale prep (quick-261104-nar, locked D-4): the SAME
+convert-to-grayscale toggle+mode (Luminance / R / G / B) the batch offers.
+When on, the working image, the four histograms, the armed-pick frame and
+every preview derive from the ONE-TIME gray-converted base (never
+per-frame); the detached ORIGINAL base stays the undo/restore source, and
+dropper calls pass the gray mode as a 3rd sampler argument so picks sample
+the plane being graded. ``Apply`` also stores ``result_gray =
+(enabled, mode)`` so what the user graded is exactly what the batch applies.
 """
 from __future__ import annotations
 
@@ -52,6 +61,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
+    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFormLayout,
@@ -518,6 +529,14 @@ class CurvesDialog(QDialog):
     endpoint OUTPUTS and are never driven by picks. Auto reads the
     precomputed D-08 histogram via ``image_ops.auto_levels_points``
     without ever recomputing it.
+
+    Grayscale prep (quick-261104-nar, locked D-4): ``Convert to grayscale
+    first`` + a Luminance/R/G/B mode combo. ``self._work_image`` is the
+    single preview source (equals ``_page_image`` when off); toggling or
+    changing the mode performs ONE ``image_ops.to_grayscale`` conversion +
+    ONE histogram recompute + ONE ``_refresh`` (the single-driver law).
+    Droppers pass the gray mode to the sampler as a 3rd argument when on;
+    ``[Apply]`` additionally stores ``result_gray = (enabled, mode)``.
     """
 
     # Gamma log-slider mapping (UI-SPEC surface 30 range 0.10..4.00) — the
@@ -570,6 +589,13 @@ class CurvesDialog(QDialog):
         self._gamma_syncing = False
         self._selected = 0
         self._current_channel = "RGB"
+        # Grayscale prep state (quick-261104-nar, locked D-4): the working
+        # image is the single preview source — equals ``_page_image`` while
+        # the toggle is off, the one-time gray conversion while on. The
+        # detached base stays the undo/restore source, untouched.
+        self._gray_enabled = False
+        self._gray_mode = "luminance"
+        self._work_image = page_image
         # Level-pick state (quick-261102-ifg): the last picked input values
         # (None until first pick) — the guard state + the readout source —
         # plus the armed dropper kind and its fullscreen overlay.
@@ -579,25 +605,11 @@ class CurvesDialog(QDialog):
         self._pick_overlay: _LevelPickOverlay | None = None
         # D-08: per-channel histograms computed ONCE at open from a detached
         # copy of the page image (Pitfall 2/5) — never recomputed while
-        # editing. Master = luminance, R/G/B = the plane (A7).
-        self._histograms: dict[str, np.ndarray | None] = {
-            ch: None for ch in self.CHANNELS
-        }
-        if page_image is not None:
-            hist_src = page_image.copy()
-            lum = (
-                0.299 * hist_src[..., 0].astype(np.float64)
-                + 0.587 * hist_src[..., 1].astype(np.float64)
-                + 0.114 * hist_src[..., 2].astype(np.float64)
-            )
-            self._histograms["RGB"] = np.histogram(
-                lum, bins=256, range=(0, 256)
-            )[0].astype(np.float64)
-            for ch, idx in (("R", 0), ("G", 1), ("B", 2)):
-                plane = hist_src[..., idx].astype(np.float64)
-                self._histograms[ch] = np.histogram(
-                    plane, bins=256, range=(0, 256)
-                )[0].astype(np.float64)
+        # editing (the gray toggle is the ONE recompute exception,
+        # quick-261104-nar). Master = luminance, R/G/B = the plane (A7).
+        self._histograms: dict[str, np.ndarray | None] = self._compute_histograms(
+            page_image.copy() if page_image is not None else None
+        )
         # Per-channel point sets — the CurveWidget edits the current
         # channel's list by reference (D-06 channel independence).
         self._channel_points: dict[str, list[tuple[int, int]]] = {
@@ -610,6 +622,11 @@ class CurvesDialog(QDialog):
             list(self._channel_points["RGB"]),
             {ch: list(pts) for ch, pts in self._channel_points.items()},
         )
+        # quick-261104-nar: the gray-prep carrier + the batch-request flag
+        # (consumed by _on_curves — setting both here keeps the dialog
+        # self-contained; result_values' 2-tuple shape is untouched).
+        self.result_gray: tuple[bool, str] = (False, "luminance")
+        self.batch_requested = False
 
         # D-12: 14px Body base font from birth (A4 — assert pixelSize).
         base_font = QFont(self.font())
@@ -707,6 +724,35 @@ class CurvesDialog(QDialog):
         pick_row.addStretch(1)
         root.addLayout(pick_row)
 
+        # ---- grayscale-prep row (quick-261104-nar, locked D-4): the SAME
+        # toggle+mode the batch options dialog offers. Toggling performs
+        # ONE to_grayscale conversion of the working image + ONE histogram
+        # recompute + ONE _refresh (the single-driver law); the detached
+        # base is never converted in place. The mode combo is enabled iff
+        # the checkbox is checked AND a page exists; the checkbox is
+        # disabled without a page (nothing to convert).
+        self.gray_check = QCheckBox("Convert to grayscale first", self)
+        self.gray_check.setEnabled(page_image is not None)
+        self.gray_check.setToolTip(
+            "Grade a grayscale copy (one-time conversion). Luminance or a "
+            "single channel — the stain-buster for recycled-paper scans."
+        )
+        self.gray_mode_combo = QComboBox(self)
+        for label, mode in (
+            ("Luminance", "luminance"),
+            ("R", "R"),
+            ("G", "G"),
+            ("B", "B"),
+        ):
+            self.gray_mode_combo.addItem(label, mode)
+        self.gray_mode_combo.setEnabled(False)  # unchecked at birth
+        self.gray_mode_combo.setToolTip("The grayscale extraction mode.")
+        gray_row = QHBoxLayout()
+        gray_row.addWidget(self.gray_check)
+        gray_row.addWidget(self.gray_mode_combo)
+        gray_row.addStretch(1)
+        root.addLayout(gray_row)
+
         # ---- the curve grid (stretch) ------------------------------------
         self.curve_widget = CurveWidget(self)
         # Hand the widget the CURRENT channel's list by reference — widget
@@ -797,6 +843,14 @@ class CurvesDialog(QDialog):
         self.auto_btn.clicked.connect(self._on_auto)
         self.finished.connect(self._on_finished_end_pick)
 
+        # Grayscale prep (quick-261104-nar): toggle/mode changes funnel
+        # through the shared _apply_gray_state -> _refresh (ONE preview
+        # fire each — the single-driver law).
+        self.gray_check.toggled.connect(self._on_gray_toggled)
+        self.gray_mode_combo.currentIndexChanged.connect(
+            self._on_gray_mode_changed
+        )
+
         # Apply the initial state once: clamps + preview with the defaults.
         self._refresh()
 
@@ -807,6 +861,38 @@ class CurvesDialog(QDialog):
         row.addWidget(slider, 1)
         row.addWidget(spin)
         return row
+
+    def _compute_histograms(
+        self, src: np.ndarray | None
+    ) -> dict[str, np.ndarray | None]:
+        """Per-channel histograms from ``src`` (D-08 verbatim math).
+
+        Master = the 0.299/0.587/0.114 float64 luminance, R/G/B = the
+        plane (A7). Computed ONCE at open from a detached copy (the ctor)
+        and ONCE per grayscale toggle (quick-261104-nar — the gray image
+        is what the user grades, so its distribution is what Auto reads);
+        never recomputed on control changes. ``src=None`` -> all-None
+        (the bare-dialog contract).
+        """
+        hists: dict[str, np.ndarray | None] = {
+            ch: None for ch in self.CHANNELS
+        }
+        if src is None:
+            return hists
+        lum = (
+            0.299 * src[..., 0].astype(np.float64)
+            + 0.587 * src[..., 1].astype(np.float64)
+            + 0.114 * src[..., 2].astype(np.float64)
+        )
+        hists["RGB"] = np.histogram(lum, bins=256, range=(0, 256))[
+            0
+        ].astype(np.float64)
+        for ch, idx in (("R", 0), ("G", 1), ("B", 2)):
+            plane = src[..., idx].astype(np.float64)
+            hists[ch] = np.histogram(plane, bins=256, range=(0, 256))[
+                0
+            ].astype(np.float64)
+        return hists
 
     # -------------------------------------------------------------- gamma map
     def _gamma_to_slider(self, gamma: float) -> int:
@@ -915,6 +1001,48 @@ class CurvesDialog(QDialog):
         self.curve_widget.update()
         self._refresh()
 
+    # --------------------------------------- grayscale prep (quick-261104-nar)
+    def _sync_gray_row(self) -> None:
+        """Mode combo enabled iff the toggle is checked AND a page exists."""
+        self.gray_mode_combo.setEnabled(
+            self._gray_enabled and self._page_image is not None
+        )
+
+    def _on_gray_toggled(self, on: bool) -> None:
+        """The gray toggle: set state, resync the row, apply once."""
+        self._gray_enabled = bool(on)
+        self._sync_gray_row()
+        self._apply_gray_state()
+
+    def _on_gray_mode_changed(self, _index: int) -> None:
+        """A mode change re-converts with the new mode (one apply)."""
+        mode = self.gray_mode_combo.currentData()
+        if mode in ("luminance", "R", "G", "B"):
+            self._gray_mode = mode
+        self._apply_gray_state()
+
+    def _apply_gray_state(self) -> None:
+        """The ONE gray apply: convert the working image ONCE (never
+        per-frame), recompute all four histograms from it, point the curve
+        widget at the recomputed current-channel histogram, then fire ONE
+        ``_refresh`` (the single-driver law). No page -> preview-only no-op.
+        """
+        if self._page_image is not None:
+            if self._gray_enabled:
+                self._work_image = image_ops.to_grayscale(
+                    self._page_image.copy(), self._gray_mode
+                )
+            else:
+                self._work_image = self._page_image
+            self._histograms = self._compute_histograms(
+                self._work_image.copy()
+            )
+            self.curve_widget._histogram = self._histograms[
+                self._current_channel
+            ]
+            self.curve_widget.update()
+        self._refresh()
+
     # ------------------------------------------- level picks (quick-261102-ifg)
     def _force_rgb_master(self) -> None:
         """Switch to the RGB master channel — the ``_on_channel_clicked``
@@ -997,7 +1125,15 @@ class CurvesDialog(QDialog):
         if kind is None or self._original_level_callback is None:
             self._refresh()
             return
-        v = self._original_level_callback(global_pos.x(), global_pos.y())
+        # quick-261104-nar (locked D-4): gray ON -> the mode rides as a 3rd
+        # sampler argument so the pick samples the PLANE being graded; OFF
+        # -> the legacy 2-arg form (existing sampler stubs keep working).
+        if self._gray_enabled:
+            v = self._original_level_callback(
+                global_pos.x(), global_pos.y(), self._gray_mode
+            )
+        else:
+            v = self._original_level_callback(global_pos.x(), global_pos.y())
         if v is None:
             self._refresh()  # missed the page — graded preview back, no state
             return
@@ -1173,21 +1309,26 @@ class CurvesDialog(QDialog):
         composition is ``image_ops.curves_page`` (A1: per-channel LUTs
         applied after the master). No image, no callback -> no-op.
 
-        While a dropper is armed (quick-261102-ifg amd 2) the frame is the
-        ORIGINAL base instead: picks are aimed and sampled against
-        pre-Curves values (what the user sees and what the sampler reads
-        agree). Any refresh while armed re-sends the base; the pick,
-        miss, refusal, or cancel closes the overlay first, so the next
-        refresh snaps the canvas back to the graded preview.
+        quick-261104-nar: BOTH branches read ``self._work_image`` — the
+        one-time gray-converted base when the gray toggle is on (locked
+        D-4: the preview derives from the gray image, never a per-frame
+        conversion), the detached base otherwise. While a dropper is armed
+        (quick-261102-ifg amd 2) the frame is that same working image
+        UN-composed: picks are aimed and sampled against what the user is
+        grading (gray base when gray is on). Any refresh while armed
+        re-sends it; the pick, miss, refusal, or cancel closes the overlay
+        first, so the next refresh snaps the canvas back to the graded
+        preview.
         """
         if self._page_image is None or self.preview_callback is None:
             return
+        src = self._work_image if self._work_image is not None else self._page_image
         if self._pick_overlay is not None:
-            # Armed: the frame is the ORIGINAL base (see docstring).
-            frame = self._page_image.copy()
+            # Armed: the frame is the working base, un-composed (above).
+            frame = src.copy()
         else:
             frame = image_ops.curves_page(
-                self._page_image,
+                src,
                 self._channel_points["RGB"],
                 {ch: self._channel_points[ch] for ch in ("R", "G", "B")},
             )
@@ -1199,4 +1340,7 @@ class CurvesDialog(QDialog):
             list(self._channel_points["RGB"]),
             {ch: list(pts) for ch, pts in self._channel_points.items()},
         )
+        # quick-261104-nar: the gray-prep carrier rides beside the payload
+        # (additive — result_values' 2-tuple shape is untouched).
+        self.result_gray = (self._gray_enabled, self._gray_mode)
         self.accept()
