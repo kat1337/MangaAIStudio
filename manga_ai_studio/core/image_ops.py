@@ -636,7 +636,13 @@ def auto_levels_points(hist, clip: float = 0.005) -> tuple[int, int]:
     return (black, white)
 
 
-def patch_level(page_rgb: np.ndarray, x: int, y: int, radius: int = 2) -> int:
+def patch_level(
+    page_rgb: np.ndarray,
+    x: int,
+    y: int,
+    radius: int = 2,
+    channel: str = "luminance",
+) -> int:
     """The picked white/black point value: MEDIAN luminance over the patch.
 
     The eyedropper statistic for the Curves level picker (quick-261102-ifg):
@@ -650,6 +656,12 @@ def patch_level(page_rgb: np.ndarray, x: int, y: int, radius: int = 2) -> int:
     to JPEG halos and dust specks around the click; the deviation is the
     feature, not an accident). Returns ``int(round(median))`` clamped to
     ``[0, 255]``.
+
+    quick-261104-nar: the additive ``channel`` kwarg ("luminance" default /
+    "R" / "G" / "B") lets a gray-mode dropper sample the PLANE the user is
+    grading — "R"/"G"/"B" take the median of that plane over the same
+    edge-clipped patch instead of the weighted luminance. An invalid
+    channel raises ValueError (fail loudly — programming error).
 
     Caller (261102-ifg amendment 2): the Curves dropper overlay maps the
     screen click back to a FULL-RES page pixel on the ORIGINAL pre-Curves
@@ -668,6 +680,10 @@ def patch_level(page_rgb: np.ndarray, x: int, y: int, radius: int = 2) -> int:
         or page_rgb.dtype != np.uint8
     ):
         raise ValueError("expected (H,W,3) uint8 RGB")
+    if channel not in ("luminance", "R", "G", "B"):
+        raise ValueError(
+            f"channel must be 'luminance', 'R', 'G' or 'B', got {channel!r}"
+        )
     h_img, w_img = page_rgb.shape[:2]
     if not 0 <= x < w_img:
         raise ValueError(f"x must be a column index in [0, {w_img - 1}], got {x}")
@@ -678,12 +694,99 @@ def patch_level(page_rgb: np.ndarray, x: int, y: int, radius: int = 2) -> int:
         max(0, y - r) : min(h_img, y + r + 1),
         max(0, x - r) : min(w_img, x + r + 1),
     ]
-    lum = (
-        0.299 * patch[..., 0].astype(np.float64)
-        + 0.587 * patch[..., 1].astype(np.float64)
-        + 0.114 * patch[..., 2].astype(np.float64)
+    if channel == "luminance":
+        vals = (
+            0.299 * patch[..., 0].astype(np.float64)
+            + 0.587 * patch[..., 1].astype(np.float64)
+            + 0.114 * patch[..., 2].astype(np.float64)
+        )
+    else:
+        vals = patch[..., ("R", "G", "B").index(channel)].astype(np.float64)
+    return int(min(255, max(0, round(float(np.median(vals))))))
+
+
+# ---------------------------------------------------------------------------
+# Grayscale prep + color-page heuristic (quick-261104-nar) — batch leveling
+# ---------------------------------------------------------------------------
+
+# The is_likely_color threshold (locked D-2): the mean per-pixel channel
+# spread above which a page is treated as color. 12.0 keeps gray scans with
+# ±5 per-channel noise safely under while saturated covers/inserts sit well
+# above; a named, boundary-tested constant so tuning never touches call
+# sites.
+COLOR_SPREAD_THRESHOLD = 12.0
+
+# The legal to_grayscale modes (locked D-3): the dialog's luminance weights
+# or one verbatim plane (the stain-buster — extracting one channel removes
+# coffee/heat stains on recycled paper).
+_GRAY_MODES = ("luminance", "R", "G", "B")
+
+
+def to_grayscale(page_rgb: np.ndarray, mode: str = "luminance") -> np.ndarray:
+    """Convert a page to 8-bit grayscale stored in the (H,W,3) RGB shape.
+
+    NEVER a 1-bit conversion (locked D-3 — "will damage the detail"):
+    the result is the SAME (H,W,3) uint8 shape with the 8-bit gray plane
+    broadcast to all three channels, so it flows through every existing
+    RGB-path op (curves, histogram, display) unchanged. ``mode``:
+
+    - ``"luminance"`` — the dialog's EXACT float64 weights
+      ``0.299*R + 0.587*G + 0.114*B`` (the Curves histogram block's
+      math — pick values and gray pixels must live in one value-space);
+    - ``"R"`` / ``"G"`` / ``"B"`` — that plane verbatim (the stain-buster:
+      a single channel often survives a stain the composite does not).
+
+    Pure function: validates (H,W,3) uint8 (the ``levels_page`` ValueError
+    message) and ``mode`` membership, never mutates the input, and returns
+    a FRESH detached array (Pitfall 2).
+    """
+    if (
+        page_rgb.ndim != 3
+        or page_rgb.shape[2] != 3
+        or page_rgb.dtype != np.uint8
+    ):
+        raise ValueError("expected (H,W,3) uint8 RGB")
+    if mode not in _GRAY_MODES:
+        raise ValueError(f"mode must be one of {_GRAY_MODES}, got {mode!r}")
+    if mode == "luminance":
+        gray = (
+            0.299 * page_rgb[..., 0].astype(np.float64)
+            + 0.587 * page_rgb[..., 1].astype(np.float64)
+            + 0.114 * page_rgb[..., 2].astype(np.float64)
+        )
+    else:
+        gray = page_rgb[..., ("R", "G", "B").index(mode)].astype(np.float64)
+    plane = np.round(gray).clip(0, 255).astype(np.uint8)
+    out = np.empty(page_rgb.shape, dtype=np.uint8)
+    out[..., 0] = plane
+    out[..., 1] = plane
+    out[..., 2] = plane
+    return out
+
+
+def is_likely_color(
+    page_rgb: np.ndarray, threshold: float = COLOR_SPREAD_THRESHOLD
+) -> bool:
+    """The cheap color-page heuristic (locked D-2): True when the MEAN
+    per-pixel channel spread ``max(R,G,B) - min(R,G,B)`` sits STRICTLY
+    above ``threshold`` (a page exactly at the threshold is not color).
+
+    A gray scan (spread ~0, ±5 noise keeps the mean far under 12.0) reads
+    False; saturated covers/inserts read True. Pure + fully vectorized —
+    no subsampling (a 35MP page is milliseconds). Validates the page
+    (the ``levels_page`` ValueError message); the input is never mutated.
+    """
+    if (
+        page_rgb.ndim != 3
+        or page_rgb.shape[2] != 3
+        or page_rgb.dtype != np.uint8
+    ):
+        raise ValueError("expected (H,W,3) uint8 RGB")
+    spread = (
+        page_rgb.max(axis=2).astype(np.float64)
+        - page_rgb.min(axis=2).astype(np.float64)
     )
-    return int(min(255, max(0, round(float(np.median(lum))))))
+    return bool(float(spread.mean()) > float(threshold))
 
 
 # ---------------------------------------------------------------------------

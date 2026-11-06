@@ -1471,3 +1471,173 @@ def test_pick_path_curve_lut_battery(b: int, w: int) -> None:
     ref = image_ops.levels_lut(b, w, 1.0)
     delta = int(np.max(np.abs(lut.astype(int) - ref.astype(int))))
     assert delta <= 1, f"levels cross-check must stay bounded at +/-1, got {delta}"
+
+
+# ===========================================================================
+# quick-261104-nar — grayscale prep + color-page heuristic + channel sampling
+# ===========================================================================
+
+
+@pytest.mark.unit
+def test_to_grayscale_luminance_exact_weights() -> None:
+    """Luminance mode uses the dialog's EXACT float64 0.299/0.587/0.114
+    weights (pick values and gray pixels must live in one value-space —
+    locked D-3), rounded + clipped to 8-bit and broadcast to all three
+    planes of a FRESH (H,W,3) uint8 array (8-bit gray in the RGB shape,
+    NEVER 1-bit)."""
+    page = np.zeros((2, 3, 3), dtype=np.uint8)
+    page[0, 0] = (255, 0, 0)  # luminance 76.245 -> 76
+    page[0, 1] = (0, 255, 0)  # luminance 149.685 -> 150
+    page[0, 2] = (0, 0, 255)  # luminance 29.07 -> 29
+    page[1, 0] = (10, 20, 30)  # 2.99+11.74+3.42 = 18.15 -> 18
+    page[1, 1] = (128, 128, 128)  # 128 exactly
+    page[1, 2] = (200, 100, 50)  # 59.8+58.7+5.7 = 124.2 -> 124
+
+    out = image_ops.to_grayscale(page, "luminance")
+    expected_vals = np.array([[76, 150, 29], [18, 128, 124]], dtype=np.uint8)
+    assert out.dtype == np.uint8
+    assert out.shape == page.shape  # (H, W, 3) — NOT (H, W)
+    for ch in range(3):
+        assert np.array_equal(out[..., ch], expected_vals)
+    # 8-bit, not 1-bit: intermediate values survive untouched.
+    assert set(np.unique(out).tolist()) == {18, 29, 76, 124, 128, 150}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mode", ["R", "G", "B"])
+def test_to_grayscale_single_channel_modes(mode: str) -> None:
+    """Single-channel modes (the stain-buster, locked D-3) take that PLANE
+    verbatim: out R == G == B == page[mode]."""
+    plane_idx = {"R": 0, "G": 1, "B": 2}[mode]
+    yy, xx = np.mgrid[0:6, 0:8]
+    page = np.zeros((6, 8, 3), dtype=np.uint8)
+    page[..., 0] = (xx * 31).astype(np.uint8)
+    page[..., 1] = (yy * 40).astype(np.uint8)
+    page[..., 2] = 77
+
+    out = image_ops.to_grayscale(page, mode)
+    expected = page[..., plane_idx]
+    for ch in range(3):
+        assert np.array_equal(out[..., ch], expected)
+    assert out.dtype == np.uint8 and out.shape == page.shape
+
+
+@pytest.mark.unit
+def test_to_grayscale_contract_shape_dtype_planes_purity() -> None:
+    """Output is a FRESH (H,W,3) uint8 array with all planes equal (R == G
+    == B after conversion), and the INPUT is never mutated (pure function —
+    undo-snapshot safety)."""
+    rng = np.random.default_rng(2611)
+    page = rng.integers(0, 256, size=(12, 9, 3), dtype=np.uint8)
+    before = page.copy()
+
+    for mode in ("luminance", "R", "G", "B"):
+        out = image_ops.to_grayscale(page, mode)
+        assert out is not page
+        assert out.dtype == np.uint8 and out.shape == page.shape
+        assert np.array_equal(out[..., 0], out[..., 1])
+        assert np.array_equal(out[..., 1], out[..., 2])
+        # The output must not alias the input's buffer.
+        assert not np.shares_memory(out, page)
+    assert np.array_equal(page, before), "the input page must never be mutated"
+
+
+@pytest.mark.unit
+def test_to_grayscale_invalid_inputs_raise() -> None:
+    """Invalid shape / dtype / mode raise ValueError (the levels_page
+    message contract) — fail loudly on programming errors."""
+    with pytest.raises(ValueError):
+        image_ops.to_grayscale(np.zeros((10, 10), np.uint8))  # not 3-plane
+    with pytest.raises(ValueError):
+        image_ops.to_grayscale(np.zeros((10, 10, 4), np.uint8))  # 4 planes
+    with pytest.raises(ValueError):
+        image_ops.to_grayscale(np.zeros((10, 10, 3), np.float32))  # dtype
+    with pytest.raises(ValueError):
+        image_ops.to_grayscale(np.zeros((10, 10, 3), np.uint8), "X")  # mode
+    with pytest.raises(ValueError):
+        image_ops.to_grayscale(
+            np.zeros((10, 10, 3), np.uint8), "Luminance"
+        )  # case-sensitive
+
+
+@pytest.mark.unit
+def test_is_likely_color_gray_pages_not_color() -> None:
+    """A flat gray page and a gray page with +/-5 per-channel scanner noise
+    (the documented calibration: spread stays well under 12) are NOT
+    color."""
+    flat = np.full((20, 20, 3), 137, dtype=np.uint8)
+    assert image_ops.is_likely_color(flat) is False
+
+    rng = np.random.default_rng(42)
+    noise = rng.integers(-5, 6, size=(40, 40, 3)).astype(np.int16)
+    noisy = np.clip(137 + noise, 0, 255).astype(np.uint8)
+    assert image_ops.is_likely_color(noisy) is False
+
+
+@pytest.mark.unit
+def test_is_likely_color_saturated_page_is_color() -> None:
+    """A saturated color page (covers/inserts — every pixel fully spread)
+    reads as color."""
+    yy, xx = np.mgrid[0:16, 0:16]
+    page = np.zeros((16, 16, 3), dtype=np.uint8)
+    page[..., 0] = (xx * 16).astype(np.uint8)
+    page[..., 1] = (yy * 16).astype(np.uint8)
+    page[..., 2] = 255 - (xx * 16).astype(np.uint8)
+    assert image_ops.is_likely_color(page) is True
+
+
+@pytest.mark.unit
+def test_is_likely_color_threshold_boundary_strictly_above() -> None:
+    """The mean channel spread is compared STRICTLY above the threshold:
+    a page whose mean spread sits exactly AT or BELOW it is not color;
+    above it is. Also validates the threshold kwarg is honored."""
+    # Two of four pixels spread 200, two flat -> mean spread exactly 100.
+    page = np.zeros((2, 2, 3), dtype=np.uint8)
+    page[0, 0] = (0, 100, 200)
+    page[0, 1] = (0, 100, 200)
+    mean_100 = image_ops.is_likely_color(page, threshold=100.0)
+    assert mean_100 is False, "exactly at the threshold is NOT color"
+    assert image_ops.is_likely_color(page, threshold=99.9) is True
+
+    # Mean spread below the threshold.
+    low = np.zeros((2, 2, 3), dtype=np.uint8)
+    low[0, 0] = (100, 110, 120)  # spread 20; the rest flat -> mean 5
+    assert image_ops.is_likely_color(low, threshold=12.0) is False
+    assert image_ops.is_likely_color(low, threshold=4.0) is True
+
+
+@pytest.mark.unit
+def test_is_likely_color_invalid_page_raises() -> None:
+    """A non-(H,W,3)-uint8 page raises ValueError (the shape contract)."""
+    with pytest.raises(ValueError):
+        image_ops.is_likely_color(np.zeros((10, 10), np.uint8))
+    with pytest.raises(ValueError):
+        image_ops.is_likely_color(np.zeros((10, 10, 3), np.float64))
+
+
+@pytest.mark.unit
+def test_patch_level_channel_reads_plane_median() -> None:
+    """The additive ``channel`` kwarg: "R"/"G"/"B" read that PLANE's median
+    over the same edge-clipped patch (same int(round(...)) clamp), instead
+    of the weighted luminance; the default path is byte-identical to the
+    2-arg form (existing callers unchanged)."""
+    page = np.zeros((9, 9, 3), dtype=np.uint8)
+    page[:3, :3] = (10, 200, 90)  # the clipped 3x3 at (0, 0)
+    lum = int(round(0.299 * 10 + 0.587 * 200 + 0.114 * 90))  # 129.76 -> 130
+
+    assert image_ops.patch_level(page, 0, 0) == lum  # default = luminance
+    assert image_ops.patch_level(page, 0, 0, channel="luminance") == lum
+    assert image_ops.patch_level(page, 0, 0, channel="R") == 10
+    assert image_ops.patch_level(page, 0, 0, channel="G") == 200
+    assert image_ops.patch_level(page, 0, 0, channel="B") == 90
+
+
+@pytest.mark.unit
+def test_patch_level_invalid_channel_raises() -> None:
+    """An invalid channel raises ValueError — a programming error must
+    fail loudly (no silent luminance fallback)."""
+    page = np.full((5, 5, 3), 128, dtype=np.uint8)
+    with pytest.raises(ValueError):
+        image_ops.patch_level(page, 2, 2, channel="X")
+    with pytest.raises(ValueError):
+        image_ops.patch_level(page, 2, 2, channel="rgb")
