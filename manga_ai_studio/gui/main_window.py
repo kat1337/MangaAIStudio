@@ -156,6 +156,26 @@ _STYLE_FILL_KEYS = frozenset(
 _QSETTINGS_ORG = "MangaAIStudio"
 _QSETTINGS_APP = "MangaAIStudio"
 
+
+def _qsettings_bool(settings, key: str, default: bool) -> bool:
+    """Tolerant QSettings bool read (quick-261104-nar): native-format
+    values come back as bool, ini-format as "true"/"false" strings —
+    anything unparseable falls back to ``default`` (the T-05-07 discipline:
+    a garbage value can never reach the flow)."""
+    raw = settings.value(key, default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1", "yes", "on")
+    return default
+
+
+def _qsettings_gray_mode(settings, key: str) -> str:
+    """Tolerant QSettings gray-mode read: one of luminance/R/G/B, else the
+    luminance default (an invalid stored value degrades, never crashes)."""
+    raw = str(settings.value(key, "luminance") or "luminance")
+    return raw if raw in ("luminance", "R", "G", "B") else "luminance"
+
 # quick-260907-nfq: the entries the lazy project open decompresses per page —
 # the tiny meta head only. Pixels/planes are deferred to first visit (the
 # `_materialize_page_state` gap-fill), batch dispatch (light tier), or save
@@ -307,6 +327,9 @@ class MainWindow(QMainWindow):
         # {done}/{total} from the worker's (percent, name) emissions). 0
         # while no typeset batch runs.
         self._batch_typeset_total = 0
+        # quick-261104-nar: the page count of the running batch LEVELING
+        # run — mirrors the totals above ({done}/{total} progress copy).
+        self._batch_level_total = 0
 
         # Bug A (checkpoint rework): the current batch's mode ("detect" /
         # "clean" / "detect_and_clean") so ``_on_batch_progress`` can render
@@ -344,6 +367,17 @@ class MainWindow(QMainWindow):
         # Inpaint history hook (plan 06 wires the real HistoryManager here;
         # _on_inpaint_finished activates the push_image_action call site).
         self.history = HistoryManager(limit=20)
+
+        # quick-261104-nar (locked D-5): pre-batch images for pages graded
+        # by a batch leveling run. History is a single HistoryManager reset
+        # on EVERY page switch, so a record pushed for a non-current page
+        # at batch time cannot survive — instead, each page's pre-batch
+        # image is retained here and its ONE image-only record is seeded
+        # on FIRST visit (on_page_selected, after the display load — the
+        # D-11 lazy-seeding precedent). Cleared at every session swap: a
+        # stale seed indexed into the OLD list must never deliver a
+        # foreign image onto a NEW session's page.
+        self._pending_level_undo: dict[int, np.ndarray] = {}
 
         # CR-01 / WR-05 (plan 03-05 fix): suppression guard for the BOXES push
         # hook. The box restore path (apply_undo_boxes) rebuilds the layer via
@@ -2078,6 +2112,13 @@ class MainWindow(QMainWindow):
         never poisons). Cancel restores the base silently (no entry, no
         flash); Apply commits ONE image-only geometry-free entry (D-15: masks
         and boxes untouched, ``geometry_altered`` NOT set).
+
+        quick-261104-nar: an accepted dialog with ``batch_requested`` (the
+        "Apply to All Pages…" button) takes the BATCH branch instead — the
+        base is restored capture-suppressed, the options dialog collects
+        scope/skip-color/grayscale, and ``_dispatch_batch_level`` runs the
+        Worker batch (a rejected options dialog applies nothing); no
+        single-page entry is pushed on that path.
         """
         if self._op_running or self._current_page_index() is None:
             return
@@ -2088,7 +2129,9 @@ class MainWindow(QMainWindow):
             return
         base = base.copy()
 
-        def _sample_original_level(gx: int, gy: int) -> int | None:
+        def _sample_original_level(
+            gx: int, gy: int, channel: str = "luminance"
+        ) -> int | None:
             """The dropper sampler: a screen click -> ORIGINAL page level.
 
             The user report (261102-ifg amendment 2): re-picking must be
@@ -2097,11 +2140,17 @@ class MainWindow(QMainWindow):
             maps to a full-res page pixel via the canvas (zoom/pan-proof)
             and the 5x5 median patch reads from the detached pre-dialog
             ``base``, so picks are always true original values.
+
+            quick-261104-nar (locked D-4): when the dialog grades a
+            grayscale copy, the dropper passes its mode here so the pick
+            samples the PLANE being graded (``patch_level(channel=...)``).
             """
             page_xy = self.canvas.page_pixel_at_global(QPoint(gx, gy))
             if page_xy is None:
                 return None  # missed the page — the dialog ignores the click
-            return image_ops.patch_level(base, page_xy[0], page_xy[1])
+            return image_ops.patch_level(
+                base, page_xy[0], page_xy[1], channel=channel
+            )
 
         dialog = CurvesDialog(
             self,
@@ -2137,11 +2186,87 @@ class MainWindow(QMainWindow):
         # by _apply_geometry_op's tail rebaseline_original() (D-14).
         self.canvas.set_image_from_numpy_preview(base.copy(), capture_original=False)
 
+        # quick-261104-nar (locked D-1): "Apply to All Pages…" accepted —
+        # the canvas is already back on the pre-dialog base (restored
+        # above), so NO single-page apply/undo/flash happens here; the
+        # batch re-grades the current page from its materialized pre-state.
+        # Collect options, then dispatch; a rejected options dialog applies
+        # NOTHING (the canvas simply keeps the restored base).
+        if getattr(dialog, "batch_requested", False):
+            self._start_batch_level(dialog, base)
+            return
+
         def _transform():
             return image_ops.curves_page(base, master, channels), None, None
 
         self._apply_geometry_op(
             "curves", geometry=False, transform_fn=_transform, flash="Curves applied."
+        )
+
+    def _start_batch_level(self, dialog, base: np.ndarray) -> None:
+        """The Apply-to-All-Pages tail of ``_on_curves`` (quick-261104-nar).
+
+        Opens the options dialog (scope / skip-color / grayscale prep —
+        the remembered defaults are read from ``_settings()`` first, with
+        the dialog's own grading gray as the freshest remembered choice
+        when it graded a grayscale copy, the locked D-4 tail), persists the
+        remembered keys on accept (the scope is transient — never
+        persisted), resolves the scope pages and dispatches the Worker
+        batch. A rejected options dialog applies nothing.
+        """
+        from manga_ai_studio.gui.curves_dialog import _BatchLevelOptionsDialog
+
+        current_page_is_color = bool(image_ops.is_likely_color(base))
+        settings = self._settings()
+        remembered = {
+            "skip_color": _qsettings_bool(settings, "curvesBatchSkipColor", True),
+            "gray_enabled": _qsettings_bool(
+                settings, "curvesBatchGrayEnabled", False
+            ),
+            "gray_mode": _qsettings_gray_mode(settings, "curvesBatchGrayMode"),
+        }
+        # Locked D-4 tail: what the user graded is exactly what the batch
+        # applies — a grading that used the gray toggle is the freshest
+        # remembered choice (the user may still override in the options).
+        dlg_gray_on, dlg_gray_mode = getattr(
+            dialog, "result_gray", (False, "luminance")
+        )
+        if dlg_gray_on:
+            remembered["gray_enabled"] = True
+            remembered["gray_mode"] = dlg_gray_mode
+
+        selected = self.file_table.selected_paths()
+        options = _BatchLevelOptionsDialog(
+            self,
+            total_pages=len(self.image_files),
+            selected_count=len(selected),
+            current_page_is_color=current_page_is_color,
+            remembered=remembered,
+        )
+        if options.exec() != QDialog.DialogCode.Accepted:
+            return  # rejected: nothing applied (the canvas keeps the base)
+        chosen = options.result_values or {}
+        settings.setValue("curvesBatchSkipColor", bool(chosen["skip_color"]))
+        settings.setValue("curvesBatchGrayEnabled", bool(chosen["gray_enabled"]))
+        settings.setValue("curvesBatchGrayMode", chosen["gray_mode"])
+
+        if chosen["scope"] == "selected":
+            by_path = {imf.path: i for i, imf in enumerate(self.image_files)}
+            scope_indices = sorted(
+                {by_path[p] for p in selected if p in by_path}
+            )
+        else:
+            scope_indices = list(range(len(self.image_files)))
+        if not scope_indices:
+            return
+        master, channels = dialog.result_values
+        self._dispatch_batch_level(
+            scope_indices,
+            master,
+            channels,
+            bool(chosen["gray_enabled"]),
+            chosen["gray_mode"],
+            bool(chosen["skip_color"]),
         )
 
     def _on_denoise(self) -> None:
@@ -2629,6 +2754,9 @@ class MainWindow(QMainWindow):
         # quick-260826-vhh (T-QHH-03): the swap invalidates any in-flight
         # async-save completion for the previous session.
         self._session_generation += 1
+        # quick-261104-nar: stale batch-leveling seeds are index-scoped to
+        # the OUTGOING list — never deliver them into the new session.
+        self._pending_level_undo.clear()
         # Cross-session bleed fix (quick 260826-1by): retire the OUTGOING
         # index before anything can observe the swapped-in list.
         self._last_page_index = None
@@ -2685,6 +2813,9 @@ class MainWindow(QMainWindow):
         # quick-260826-vhh (T-QHH-03): a new session invalidates any
         # in-flight async-save completion for the previous one.
         self._session_generation += 1
+        # quick-261104-nar: stale batch-leveling seeds are index-scoped to
+        # the OUTGOING list — never deliver them into the new session.
+        self._pending_level_undo.clear()
         # Cross-session bleed fix (quick 260826-1by): ``None`` retires the
         # OUTGOING index so the explicitly-called on_page_selected below can
         # never persist the previous session's canvas mask/planes into this
@@ -2934,6 +3065,24 @@ class MainWindow(QMainWindow):
                     " unsupported format.",
                 )
                 return
+
+        # Step 3b (quick-261104-nar, locked D-5): FIRST visit to a page a
+        # batch leveling run graded — pop the retained pre-batch image and
+        # push its ONE image-only record NOW, AFTER the display load
+        # (history was reset at Step 2; anything pushed earlier would be
+        # wiped, and a record pushed for a non-current page at batch time
+        # cannot survive a page switch at all — the D-11 lazy-seeding
+        # precedent). Ctrl+Z restores the pre-batch image and the page can
+        # be re-graded individually; a second visit adds nothing (the
+        # app's universal per-page undo semantics). D-15: image-only —
+        # geometry_altered is never set here.
+        seed = self._pending_level_undo.pop(incoming_idx, None)
+        if seed is not None:
+            self._record_geometry_op_name("curves")
+            self.history.push_geometry_state(
+                seed, mask_qimage=None, boxes=None
+            )
+            self._update_undo_redo_actions()
 
         # Step 4: restore the INCOMING page's persisted mask onto the canvas.
         # _current_page_index() now correctly returns the INCOMING index
@@ -4317,6 +4466,9 @@ class MainWindow(QMainWindow):
         # quick-260826-vhh (T-QHH-03): the swap invalidates any in-flight
         # async-save completion for the previous session.
         self._session_generation += 1
+        # quick-261104-nar: stale batch-leveling seeds are index-scoped to
+        # the OUTGOING list — never deliver them into the new session.
+        self._pending_level_undo.clear()
         # Cross-session bleed fix (quick 260826-1by): retire the OUTGOING
         # index BEFORE anything can observe the swapped-in list while the
         # canvas still holds prior-session state (D-11 seam rule).
@@ -4367,6 +4519,9 @@ class MainWindow(QMainWindow):
         # quick-260826-vhh (T-QHH-03): the swap invalidates any in-flight
         # async-save completion for the previous session.
         self._session_generation += 1
+        # quick-261104-nar: stale batch-leveling seeds are index-scoped to
+        # the OUTGOING list — never deliver them into the new session.
+        self._pending_level_undo.clear()
         # Cross-session bleed fix (quick 260826-1by): retire the OUTGOING
         # index BEFORE anything can observe the swapped-in list while the
         # canvas still holds prior-session state (D-11 seam rule).
@@ -8933,6 +9088,200 @@ class MainWindow(QMainWindow):
         self._op_running = False
         self._batch_active = False
         self._batch_typeset_total = 0
+        self.file_table.setEnabled(True)  # T-02-05: re-enable navigation
+        self.progress_bar.hide()
+        self._refresh_action_states()
+        if cancelled:
+            self.status_bar_left.setText("Cancelled")
+            self._batch_cancelled = False
+
+    def _dispatch_batch_level(
+        self,
+        scope_indices,
+        master,
+        channels,
+        gray_enabled: bool,
+        gray_mode: str,
+        skip_color: bool,
+    ) -> None:
+        """Apply-to-All-Pages dispatch (quick-261104-nar): run
+        ``batch_level_pages`` on a single Worker (mirrors
+        ``_dispatch_batch_ocr_export``).
+
+        Pitfall 7 flush seam first, then every scope page's pixels
+        materialize ON THE GUI THREAD — ``current_image`` when present,
+        else ``_materialize_page_state(want_pixels=True)`` for lazy
+        project pages (grading ``page.path`` directly would grade the
+        PRISTINE original and silently discard .mas edits), else a
+        headless disk read (the ``_read_image_bgr`` + cvtColor
+        precedent; ``current_image`` is set so the pre-state stays
+        authoritative). Only then do detached ``(idx, name,
+        pixels.copy())`` tuples cross the thread boundary (Pitfall 2).
+        The Worker auto-injects ``progress_callback`` + ``abort_flag`` as
+        the last two kwargs; the finished handler writes each page's model
+        state + ONE image-only undo record per page (locked D-5).
+        """
+        if self._op_running or self._batch_active:
+            return
+        if not scope_indices or not self.image_files:
+            return
+
+        # Pitfall 7 flush seam: persist the live canvas (image + boxes)
+        # into the outgoing page BEFORE projection so the batch describes
+        # the live canvas.
+        self._snapshot_current_page()
+
+        from manga_ai_studio.core.batch_runner import (
+            _read_image_bgr,
+            batch_level_pages,
+        )
+
+        current_idx = self._current_page_index()
+        payload: list[tuple[int, str, np.ndarray]] = []
+        for idx in scope_indices:
+            if not 0 <= idx < len(self.image_files):
+                continue
+            imf = self.image_files[idx]
+            if idx == current_idx:
+                # The current page reflects the LIVE canvas (post-flush).
+                pixels = self.canvas.get_image_numpy()
+                if pixels is None:
+                    return
+            elif imf.current_image is not None:
+                pixels = imf.current_image
+            elif self._materialize_page_state(
+                imf, idx, want_pixels=True
+            ) and imf.current_image is not None:
+                pixels = imf.current_image
+            else:
+                # Never-visited folder page: the non-ASCII-safe headless
+                # read; current_image is set so the model's pre-state is
+                # authoritative for the undo seed.
+                import cv2  # lazy import — keeps the main thread import-light
+
+                bgr = _read_image_bgr(imf.path)
+                pixels = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                imf.current_image = pixels
+            # Pitfall 2: EVERY handoff detaches from live GUI state.
+            payload.append((idx, imf.path.name, pixels.copy()))
+        if not payload:
+            return
+
+        task_fn = partial(
+            batch_level_pages,
+            payload,
+            master,
+            channels,
+            gray_enabled,
+            gray_mode,
+            skip_color,
+        )
+        worker = Worker(task_fn, abort_signal=self.batch_abort_requested)
+        worker.signals.progress.connect(self._on_batch_level_progress)
+        worker.signals.result.connect(self._on_batch_level_finished)
+        worker.signals.error.connect(self._on_batch_level_error)
+        # Pitfall 7: finished ALWAYS fires (Worker.run's finally), so
+        # cleanup always runs even on abort/error; aborted also routes to
+        # the same idempotent cleanup handler.
+        worker.signals.aborted.connect(self._on_batch_level_cleanup)
+        worker.signals.finished.connect(self._on_batch_level_cleanup)
+        worker.setAutoDelete(True)
+
+        # D-08: the batch blocks the editor (T-02-05) + the batch surface.
+        self._op_running = True
+        self._batch_active = True
+        self._batch_level_total = len(payload)
+        self._batch_cancelled = False
+        self.file_table.setEnabled(False)
+        self._refresh_action_states()
+        self.error_chip.hide()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.show()
+        self.status_bar_left.setText(f"Leveling pages\u2026 0/{len(payload)}")
+        QThreadPool.globalInstance().start(worker)
+
+    def _on_batch_level_progress(self, payload) -> None:
+        """Update the status bar + progress bar per page (D-10 shape)."""
+        if isinstance(payload, tuple) and len(payload) == 2:
+            percent, name = payload
+        else:
+            return
+        total = self._batch_level_total or 0
+        done = round(int(percent) * total / 100) if total else 0
+        self.progress_bar.setValue(int(percent))
+        self.status_bar_left.setText(
+            f"Leveling pages\u2026 {done}/{total} \u2014 {name}"
+        )
+
+    def _on_batch_level_finished(self, result: dict) -> None:
+        """Write each graded page's model state + its ONE image-only undo
+        record (locked D-5), then flash the completion copy.
+
+        The CURRENT page (when in scope) gets the LIVE record — the
+        ``_apply_geometry_op`` image-only tail spelled out (the gate would
+        refuse while ``_op_running``, and this handler runs before the
+        cleanup): display, ONE ``push_geometry_state(pre, None, None)``,
+        ``rebaseline_original()``; ``geometry_altered`` is NEVER set
+        (D-15). Non-current pages get their pre-batch image retained in
+        ``_pending_level_undo`` and the same ONE record seeded on FIRST
+        visit (``on_page_selected`` — history resets on every switch).
+        """
+        results = result.get("results", []) if isinstance(result, dict) else []
+        skipped = result.get("skipped", []) if isinstance(result, dict) else []
+        failed = result.get("failed", []) if isinstance(result, dict) else []
+        current_idx = self._current_page_index()
+        live_record_pushed = False
+        for idx, out in results:
+            if not 0 <= idx < len(self.image_files):
+                continue
+            pre = self.image_files[idx].current_image
+            if pre is None:
+                logger.error(
+                    f"Batch leveling: page {idx} has no pre-state; skipping"
+                )
+                continue
+            pre = pre.copy()  # detach (Pitfall 2)
+            self.image_files[idx].current_image = out.copy()  # CR-01
+            if idx == current_idx:
+                self.canvas.set_image_from_numpy(out)
+                self._record_geometry_op_name("curves")
+                self.history.push_geometry_state(
+                    pre, mask_qimage=None, boxes=None
+                )
+                self.canvas.rebaseline_original()
+                live_record_pushed = True
+            else:
+                self._pending_level_undo[idx] = pre
+        if live_record_pushed:
+            self._update_undo_redo_actions()
+        flash = f"Applied Curves to {len(results)} page(s)."
+        if skipped:
+            flash += f" {len(skipped)} color page(s) skipped."
+        if failed:
+            flash += f" {len(failed)} page(s) failed \u2014 see the log."
+        self._set_session_dirty()
+        self._refresh_action_states()
+        self._show_transient_status(flash)
+
+    def _on_batch_level_error(self, worker_error) -> None:
+        """Log the batch-leveling failure + show the error chip (T-01-08
+        mirror). The finished-always-fires cleanup re-enables the editor."""
+        logger.error(f"Batch leveling failed: {worker_error}")
+        self._show_error_chip("Batch leveling error")
+        self.status_bar_left.setText("Batch leveling failed")
+
+    def _on_batch_level_cleanup(self, _args) -> None:
+        """Unconditionally clear the batch-leveling state (Pitfall 7).
+
+        Connected to BOTH ``aborted`` and ``finished`` (idempotent — the
+        Worker.run finally always emits finished), so the editor is never
+        stuck disabled; a cancel renders the "Cancelled" status (the Bug B
+        pattern — stale progress text must not linger)."""
+        cancelled = self._batch_cancelled
+        self._op_running = False
+        self._batch_active = False
+        self._batch_level_total = 0
         self.file_table.setEnabled(True)  # T-02-05: re-enable navigation
         self.progress_bar.hide()
         self._refresh_action_states()

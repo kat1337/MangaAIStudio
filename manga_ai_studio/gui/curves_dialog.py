@@ -69,6 +69,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QRadioButton,
     QSlider,
     QSpinBox,
     QToolButton,
@@ -133,6 +134,32 @@ QToolButton {
 }
 QToolButton:hover { background: #34343c; }
 QToolButton:checked { border: 1px solid #00d4ff; color: #00d4ff; }
+QComboBox {
+    background: #2d2d33;
+    border: 1px solid #3a3a42;
+    border-radius: 2px;
+    padding: 2px 8px;
+    color: #e8e8ea;
+}
+QComboBox::drop-down { border: none; }
+QCheckBox { color: #e8e8ea; }
+QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid #3a3a42;
+    border-radius: 2px;
+    background: #2d2d33;
+}
+QCheckBox::indicator:checked { background: #00d4ff; }
+QRadioButton { color: #e8e8ea; }
+QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid #3a3a42;
+    border-radius: 7px;
+    background: #2d2d33;
+}
+QRadioButton::indicator:checked { background: #00d4ff; }
 """
 
 
@@ -781,14 +808,24 @@ class CurvesDialog(QDialog):
         form2.addRow("Out:", self.out_spin)
         root.addLayout(form2)
 
-        # [Cancel] [Apply] (Apply default, accent border per the QSS).
+        # [Apply to All Pages…] [Cancel] [Apply] (Apply default, accent
+        # border per the QSS). quick-261104-nar (locked D-1): the batch
+        # entry lives INSIDE the Curves dialog — grade here, push
+        # everywhere. NOT the default button (plain Apply keeps that).
         buttons = QHBoxLayout()
+        self.apply_all_btn = QPushButton("Apply to All Pages\u2026", self)
+        self.apply_all_btn.setToolTip(
+            "Push this curve to many pages in batch (options, progress, "
+            "cancel)."
+        )
+        self.apply_all_btn.clicked.connect(self._request_batch)
         self.cancel_btn = QPushButton("Cancel", self)
         self.cancel_btn.clicked.connect(self.reject)
         self.apply_btn = QPushButton("Apply", self)
         self.apply_btn.setDefault(True)
         self.apply_btn.clicked.connect(self._on_apply)
         buttons.addStretch(1)
+        buttons.addWidget(self.apply_all_btn)
         buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.apply_btn)
         root.addLayout(buttons)
@@ -1343,4 +1380,144 @@ class CurvesDialog(QDialog):
         # quick-261104-nar: the gray-prep carrier rides beside the payload
         # (additive — result_values' 2-tuple shape is untouched).
         self.result_gray = (self._gray_enabled, self._gray_mode)
+        self.accept()
+
+    def _request_batch(self) -> None:
+        """Apply to All Pages… (quick-261104-nar, locked D-1): store the
+        SAME payload Apply stores (curve points + result_gray), flag
+        ``batch_requested`` and accept — the MainWindow then opens the
+        options dialog and dispatches the batch. The canvas restore +
+        NO single-page apply happen on the MainWindow side; a rejected
+        options dialog applies nothing."""
+        self.result_values = (
+            list(self._channel_points["RGB"]),
+            {ch: list(pts) for ch, pts in self._channel_points.items()},
+        )
+        self.result_gray = (self._gray_enabled, self._gray_mode)
+        self.batch_requested = True
+        self.accept()
+
+
+class _BatchLevelOptionsDialog(QDialog):
+    """Options collector for Apply to All Pages… (quick-261104-nar).
+
+    Locked D-2/D-3: the scope radio ("All pages (N)" default vs "Selected
+    pages only", disabled when the file-table selection is empty), the
+    "Skip likely color pages" checkbox (default ON), and the "Convert to
+    grayscale first" checkbox with its Luminance/R/G/B mode combo (default
+    ON iff the current page is color — computed by the caller with
+    ``image_ops.is_likely_color`` — else the remembered choice read from
+    QSettings by the MainWindow).
+
+    PURE COLLECTOR (the LoadTranslationsDialog precedent): OK stores
+    ``result_values = {"scope": "all"|"selected", "skip_color": bool,
+    "gray_enabled": bool, "gray_mode": "luminance"|"R"|"G"|"B"}`` and
+    accepts; Cancel/reject stores NOTHING (``result_values`` stays None).
+    The MainWindow persists the remembered keys AFTER accept; the scope is
+    transient and never persisted. Rides the canonical ``_DIALOG_QSS``
+    chrome verbatim (Curves is the canonical dark template — zero QSS
+    duplication); no timers, no deferred work.
+    """
+
+    _MODES = (("Luminance", "luminance"), ("R", "R"), ("G", "G"), ("B", "B"))
+
+    def __init__(
+        self,
+        parent,
+        total_pages: int,
+        selected_count: int,
+        current_page_is_color: bool,
+        remembered: dict | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Apply to All Pages")
+        self.setObjectName("curves_batch_options")
+        self.setModal(True)
+
+        remembered = dict(remembered or {})
+        skip_default = bool(remembered.get("skip_color", True))
+        gray_default = bool(current_page_is_color) or bool(
+            remembered.get("gray_enabled", False)
+        )
+        mode_default = remembered.get("gray_mode", "luminance")
+        if mode_default not in ("luminance", "R", "G", "B"):
+            mode_default = "luminance"
+        self.result_values: dict | None = None
+
+        base_font = QFont(self.font())
+        base_font.setPixelSize(14)
+        self.setFont(base_font)
+
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        # ---- scope (locked D-2) ------------------------------------------
+        scope_label = QLabel("Apply the curve to:", self)
+        scope_label.setObjectName("helper_label")
+        root.addWidget(scope_label)
+        self.all_radio = QRadioButton(f"All pages ({total_pages})", self)
+        self.all_radio.setChecked(True)
+        self.selected_radio = QRadioButton("Selected pages only", self)
+        self.selected_radio.setEnabled(selected_count > 0)
+        self.scope_group = QButtonGroup(self)
+        self.scope_group.setExclusive(True)
+        self.scope_group.addButton(self.all_radio)
+        self.scope_group.addButton(self.selected_radio)
+        root.addWidget(self.all_radio)
+        root.addWidget(self.selected_radio)
+
+        # ---- skip-color (locked D-2) -------------------------------------
+        self.skip_color_check = QCheckBox("Skip likely color pages", self)
+        self.skip_color_check.setChecked(skip_default)
+        self.skip_color_check.setToolTip(
+            "Auto-detect color covers/inserts (channel-spread heuristic) "
+            "and leave them ungraded."
+        )
+        root.addWidget(self.skip_color_check)
+
+        # ---- grayscale prep (locked D-3) ---------------------------------
+        self.gray_check = QCheckBox("Convert to grayscale first", self)
+        self.gray_check.setChecked(gray_default)
+        self.gray_check.setToolTip(
+            "Grayscale every page BEFORE the curve (8-bit; Luminance or a "
+            "single channel — the stain-buster)."
+        )
+        self.gray_mode_combo = QComboBox(self)
+        for label, mode in self._MODES:
+            self.gray_mode_combo.addItem(label, mode)
+        for i, (_label, mode) in enumerate(self._MODES):
+            if mode == mode_default:
+                self.gray_mode_combo.setCurrentIndex(i)
+                break
+        self.gray_mode_combo.setEnabled(gray_default)
+        gray_row = QHBoxLayout()
+        gray_row.addWidget(self.gray_check)
+        gray_row.addWidget(self.gray_mode_combo)
+        gray_row.addStretch(1)
+        root.addLayout(gray_row)
+
+        # ---- buttons ------------------------------------------------------
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.cancel_btn = QPushButton("Cancel", self)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.ok_btn = QPushButton("OK", self)
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(self._on_ok)
+        buttons.addWidget(self.cancel_btn)
+        buttons.addWidget(self.ok_btn)
+        root.addLayout(buttons)
+
+        self.setStyleSheet(_DIALOG_QSS)
+
+        self.gray_check.toggled.connect(self.gray_mode_combo.setEnabled)
+
+    def _on_ok(self) -> None:
+        """Store the collected choices and accept (the pure-collector OK)."""
+        self.result_values = {
+            "scope": "selected" if self.selected_radio.isChecked() else "all",
+            "skip_color": self.skip_color_check.isChecked(),
+            "gray_enabled": self.gray_check.isChecked(),
+            "gray_mode": self.gray_mode_combo.currentData(),
+        }
         self.accept()

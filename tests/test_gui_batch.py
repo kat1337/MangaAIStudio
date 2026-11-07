@@ -39,6 +39,7 @@ pytest.importorskip("PySide6")
 
 from PIL import Image  # noqa: E402
 
+from PySide6.QtCore import QObject  # noqa: E402
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QFileDialog  # noqa: E402
 
@@ -1416,3 +1417,522 @@ def test_batch_typeset_export_gets_embedded_pixels_for_lazy_pages(
     assert np.array_equal(item3.image, embedded), (
         "typeset must receive the embedded pixels, not the pristine original"
     )
+
+
+# ===========================================================================
+# quick-261104-nar — batch leveling (Apply to All Pages): the worker loop,
+# the dispatch surface, and the ONE image-only undo record per page.
+# ===========================================================================
+
+
+def _level_gray_page(val: int = 100, size: int = 8) -> np.ndarray:
+    """A gray page (r == g == b): is_likely_color -> False."""
+    return np.full((size, size, 3), val, dtype=np.uint8)
+
+
+def _level_color_page(size: int = 8) -> np.ndarray:
+    """A saturated color page: is_likely_color -> True."""
+    page = np.zeros((size, size, 3), dtype=np.uint8)
+    page[..., 0] = 255
+    page[..., 1] = 60
+    page[..., 2] = 10
+    return page
+
+
+_LEVEL_MASTER = [(0, 0), (128, 90), (255, 255)]
+
+
+class _RecordingFlag:
+    """A minimal abort_flag: ``get()`` returns the list's truthiness."""
+
+    def __init__(self, script: list[bool]) -> None:
+        self._script = list(script)
+        self.calls = 0
+
+    def get(self) -> bool:
+        if self.calls < len(self._script):
+            val = self._script[self.calls]
+        else:
+            val = self._script[-1] if self._script else False
+        self.calls += 1
+        return val
+
+
+class _RecordingProgress:
+    """A minimal progress_callback: records every emitted payload."""
+
+    def __init__(self) -> None:
+        self.emitted: list = []
+
+    def emit(self, payload) -> None:
+        self.emitted.append(payload)
+
+
+@pytest.mark.gui
+def test_file_table_extended_selection_and_selected_paths_order(
+    qtbot, tmp_path
+) -> None:
+    """FileTable is ExtendedSelection (the Selected-scope input) and
+    ``selected_paths()`` returns every selected row's Path in MODEL order
+    (rows are natsorted at populate — NOT click order); ``select_path``
+    keeps ClearAndSelect semantics so session loads still select exactly
+    one row."""
+    from PySide6.QtCore import QItemSelectionModel
+
+    window = _make_window(qtbot, tmp_path)
+    for name in ("page_a.png", "page_b.png", "page_c.png"):
+        img = QImage(12, 12, QImage.Format.Format_RGB32)
+        img.fill(QColor(120, 120, 120))
+        img.save(str(tmp_path / name))
+    window._load_folder(tmp_path)
+    model = window.file_table.model()
+    assert model.rowCount() == 3
+
+    sel = window.file_table.selectionModel()
+    # Click-order scramble: row 2 first, then row 0 — model order wins.
+    sel.setCurrentIndex(
+        model.index(2, 0), QItemSelectionModel.SelectionFlag.SelectCurrent
+    )
+    sel.select(model.index(0, 0), QItemSelectionModel.SelectionFlag.Select)
+    paths = window.file_table.selected_paths()
+    assert paths == [
+        tmp_path / "page_a.png",
+        tmp_path / "page_c.png",
+    ]
+
+    # select_path keeps ClearAndSelect: exactly one row selected.
+    window.file_table.select_path(tmp_path / "page_b.png")
+    assert window.file_table.selected_paths() == [tmp_path / "page_b.png"]
+    assert window.file_table.current_path() == tmp_path / "page_b.png"
+
+
+@pytest.mark.gui
+def test_batch_level_pages_gray_then_curve_order_with_skip() -> None:
+    """The worker loop body: gray conversion happens BEFORE the curve
+    (gray -> curve, every page), likely-color pages are skipped per page
+    (named in ``skipped``), inputs are never mutated, and the graded
+    result equals ``curves_page(to_grayscale(page, mode), ...)`` exactly.
+    Also carries the Qt-free worker-body source pin (Task 3 Done)."""
+    from manga_ai_studio.core import image_ops
+
+    gray = _level_gray_page(100)
+    color = _level_color_page()
+    payload = [
+        (0, "gray.png", gray.copy()),
+        (1, "color.png", color.copy()),
+    ]
+    progress = _RecordingProgress()
+    result = batch_runner.batch_level_pages(
+        payload,
+        list(_LEVEL_MASTER),
+        {},
+        convert_gray=True,
+        gray_mode="R",
+        skip_color=True,
+        progress_callback=progress,
+        abort_flag=None,
+    )
+
+    assert result["total"] == 2
+    assert result["skipped"] == ["color.png"]
+    assert result["failed"] == []
+    assert [idx for idx, _ in result["results"]] == [0]
+    graded = result["results"][0][1]
+    expected = image_ops.curves_page(
+        image_ops.to_grayscale(gray, "R"), list(_LEVEL_MASTER), {}
+    )
+    assert np.array_equal(graded, expected)
+    # Inputs never mutated (the gray page is unchanged; the copy contract).
+    assert np.array_equal(payload[0][2], gray)
+    assert np.array_equal(payload[1][2], color)
+    # D-10 progress: (percent, name) at the loop top of every page.
+    assert progress.emitted == [(0, "gray.png"), (50, "color.png")]
+
+    # The Qt-free worker-body pin: batch_level_pages' source contains no
+    # Qt class usage / import (numpy-Python only across threads).
+    import inspect
+
+    src = inspect.getsource(batch_runner.batch_level_pages)
+    for marker in ("PySide6", "QImage", "QPixmap", "QApplication", "QDialog"):
+        assert marker not in src, f"batch_level_pages must stay Qt-free ({marker})"
+
+
+@pytest.mark.gui
+def test_batch_level_pages_skip_off_applies_to_color_pages() -> None:
+    """skip_color=False grades color pages too; the skip gate is
+    independent of the gray conversion (skip on + gray off still skips)."""
+    from manga_ai_studio.core import image_ops
+
+    color = _level_color_page()
+    gray = _level_gray_page(80)
+
+    result = batch_runner.batch_level_pages(
+        [(0, "c.png", color.copy()), (1, "g.png", gray.copy())],
+        list(_LEVEL_MASTER),
+        {},
+        convert_gray=False,
+        gray_mode="luminance",
+        skip_color=False,
+    )
+    assert result["skipped"] == []
+    assert [idx for idx, _ in result["results"]] == [0, 1]
+    assert np.array_equal(
+        result["results"][0][1],
+        image_ops.curves_page(color, list(_LEVEL_MASTER), {}),
+    )
+
+    skipped = batch_runner.batch_level_pages(
+        [(0, "c.png", color.copy())],
+        list(_LEVEL_MASTER),
+        {},
+        convert_gray=False,
+        gray_mode="luminance",
+        skip_color=True,
+    )
+    assert skipped["skipped"] == ["c.png"]
+    assert skipped["results"] == []
+
+
+@pytest.mark.gui
+def test_batch_level_pages_loop_top_abort_and_progress() -> None:
+    """Abort is checked at the LOOP TOP ONLY: a flag that reads False then
+    True lets page 0 complete and raises ``Abort`` before page 1 starts;
+    every page emits one (percent, name) progress payload at its top."""
+    from manga_ai_studio.gui.worker_thread import Abort
+
+    pages = [
+        (0, "p0.png", _level_gray_page(10)),
+        (1, "p1.png", _level_gray_page(20)),
+        (2, "p2.png", _level_gray_page(30)),
+    ]
+    progress = _RecordingProgress()
+    with pytest.raises(Abort):
+        batch_runner.batch_level_pages(
+            pages,
+            list(_LEVEL_MASTER),
+            {},
+            convert_gray=False,
+            gray_mode="luminance",
+            skip_color=False,
+            progress_callback=progress,
+            abort_flag=_RecordingFlag([False, True]),
+        )
+    # Page 0 ran to completion; pages 1-2 never started. D-09: the abort
+    # check PRECEDES the loop-top progress emission (the _run_batch_task
+    # discipline this loop mirrors), so a page the abort stops before it
+    # starts never emits its payload — page 1's (33, "p1.png") is never
+    # emitted. The abort raised before any result dict was built.
+    assert progress.emitted == [(0, "p0.png")]
+
+    # A clean run: 3 emissions, 3 results.
+    progress2 = _RecordingProgress()
+    result = batch_runner.batch_level_pages(
+        pages,
+        list(_LEVEL_MASTER),
+        {},
+        convert_gray=False,
+        gray_mode="luminance",
+        skip_color=False,
+        progress_callback=progress2,
+        abort_flag=None,
+    )
+    assert progress2.emitted == [
+        (0, "p0.png"),
+        (33, "p1.png"),
+        (66, "p2.png"),
+    ]
+    assert len(result["results"]) == 3
+
+
+@pytest.mark.gui
+def test_batch_level_pages_per_page_failure_isolation() -> None:
+    """D-04: one bad page (wrong dtype) lands in ``failed`` with its name
+    and error string; the good pages still grade."""
+    good = _level_gray_page(50)
+    bad = np.zeros((6, 6), dtype=np.float32)  # fails the uint8 contract
+    result = batch_runner.batch_level_pages(
+        [(0, "ok.png", good.copy()), (1, "bad.png", bad), (2, "ok2.png", good.copy())],
+        list(_LEVEL_MASTER),
+        {},
+        convert_gray=False,
+        gray_mode="luminance",
+        skip_color=False,
+    )
+    assert [name for name, _err in result["failed"]] == ["bad.png"]
+    assert [idx for idx, _ in result["results"]] == [0, 2]
+    assert result["total"] == 3
+
+
+def _drive_batch_level(
+    qtbot,
+    window,
+    monkeypatch,
+    graded_value: int,
+    scope=None,
+):
+    """Dispatch a batch level on ``window`` with a deterministic worker
+    stub; returns (captured payload kwargs, result dict). Waits for the
+    cleanup (flags down) via the real Worker path."""
+    captured: dict = {}
+
+    def _stub(pages, master, channels, convert_gray, gray_mode, skip_color,
+              progress_callback=None, abort_flag=None):
+        captured["pages"] = pages
+        captured["master"] = master
+        captured["convert_gray"] = convert_gray
+        captured["gray_mode"] = gray_mode
+        captured["skip_color"] = skip_color
+        if progress_callback is not None:
+            for i, (_idx, name, _px) in enumerate(pages):
+                progress_callback.emit((int(i / len(pages) * 100), name))
+        return {
+            "results": [(idx, np.full(px.shape, graded_value, dtype=np.uint8))
+                        for idx, _name, px in pages],
+            "skipped": [],
+            "failed": [],
+            "total": len(pages),
+        }
+
+    monkeypatch.setattr(batch_runner, "batch_level_pages", _stub)
+    indices = scope if scope is not None else list(range(len(window.image_files)))
+    window._dispatch_batch_level(
+        indices, list(_LEVEL_MASTER), {}, False, "luminance", False
+    )
+    return captured
+
+
+@pytest.mark.gui
+def test_batch_level_dispatch_surface(qtbot, tmp_path, monkeypatch) -> None:
+    """The dispatch mirrors _dispatch_batch_ocr_export: flags up +
+    file_table disabled + determinate bar + status while running, then
+    flags down + table re-enabled + bar hidden + flash + dirty after the
+    Worker finishes; Cancel Batch availability follows _batch_active."""
+    window = _make_window(qtbot, tmp_path)
+    page_a, page_b = _load_two_pages(window, tmp_path)
+
+    # The spy must be a BOUND METHOD of a GUI-thread QObject: the dispatch
+    # connects ``self._on_batch_level_progress`` and the Worker emits from
+    # the pool thread — a plain Python function stored on the instance has
+    # no receiver thread affinity, so PySide6 silently never delivers the
+    # queued emission to it (probed: bound methods deliver, functors don't).
+    progress_state: dict = {}
+    orig_progress = window._on_batch_level_progress
+
+    class _ProgressSpy(QObject):
+        def record(self, payload) -> None:
+            w = window
+            progress_state["op_running"] = w._op_running
+            progress_state["batch_active"] = w._batch_active
+            progress_state["table_enabled"] = w.file_table.isEnabled()
+            progress_state["cancel_enabled"] = w.action_cancel_batch.isEnabled()
+            # The window is never mapped in tests (the onscreen flash
+            # rule), so isVisible() is always False — isHidden() tracks
+            # the dispatch's show()/cleanup's hide() independent of the
+            # unmapped ancestors (stateful assertion, not visibility).
+            progress_state["bar_hidden"] = w.progress_bar.isHidden()
+            orig_progress(payload)
+
+    spy = _ProgressSpy(window)
+    monkeypatch.setattr(window, "_on_batch_level_progress", spy.record)
+    _drive_batch_level(qtbot, window, monkeypatch, graded_value=7)
+    qtbot.waitUntil(lambda: window._op_running is False and not window._batch_active,
+                    timeout=5000)
+
+    # During the run (observed from the GUI-thread progress spy): flags,
+    # disabled table, shown determinate bar, Cancel available.
+    assert progress_state["op_running"] is True
+    assert progress_state["batch_active"] is True
+    assert progress_state["table_enabled"] is False
+    assert progress_state["cancel_enabled"] is True
+    assert progress_state["bar_hidden"] is False
+
+    # After cleanup: everything released, flash + session dirty.
+    assert window._op_running is False
+    assert window._batch_active is False
+    assert window.file_table.isEnabled() is True
+    assert window.progress_bar.isHidden()
+    assert window.action_cancel_batch.isEnabled() is False
+    assert "Applied Curves to 2 page(s)." in window.status_bar_left.text()
+    assert window._session_dirty() is True
+
+
+@pytest.mark.gui
+def test_batch_level_current_page_live_undo_record(qtbot, tmp_path) -> None:
+    """The current page gets the LIVE image-only record (locked D-5): the
+    canvas shows the graded image, ONE image-only undo entry (mask/boxes
+    stores untouched), Show Original re-baselines to the graded image
+    (D-14), geometry_altered is NEVER set (D-15), Ctrl+Z restores the
+    pre-batch bytes, and the completion flash fires."""
+    window = _make_window(qtbot, tmp_path)
+    page_a, _page_b = _load_two_pages(window, tmp_path)
+    pre0 = window.canvas.get_image_numpy().copy()
+    # The real dispatch materializes every scope page's model state before
+    # the worker runs (the flush seam + current_image write-back) — the
+    # finished handler's documented precondition (``pre`` is
+    # ``image_files[idx].current_image``). This test calls the finished
+    # handler DIRECTLY (bypassing the dispatch), so it mirrors that
+    # materialization itself — the same seam the first-visit-seed test
+    # exercises on page 1 below.
+    window.image_files[0].current_image = pre0.copy()
+
+    graded = np.full(pre0.shape, 33, dtype=np.uint8)
+    window._on_batch_level_finished(
+        {"results": [(0, graded)], "skipped": [], "failed": [], "total": 1}
+    )
+
+    assert np.array_equal(window.canvas.get_image_numpy(), graded)
+    assert np.array_equal(window.image_files[0].current_image, graded)
+    assert len(window.history._image_undo) == 1
+    assert len(window.history._mask_undo) == 0
+    assert len(window.history._boxes_undo) == 0
+    assert window.image_files[0].geometry_altered is False
+    assert np.array_equal(window.canvas._original_image_numpy, graded)
+    assert "Applied Curves to 1 page(s)." in window.status_bar_left.text()
+
+    window.on_undo()
+    assert np.array_equal(window.canvas.get_image_numpy(), pre0)
+    assert not window.history.can_undo()
+    assert window._pending_level_undo == {}
+
+
+@pytest.mark.gui
+def test_batch_level_first_visit_seed_restores_prebatch_bytes(
+    qtbot, tmp_path
+) -> None:
+    """A non-current page's ONE record is seeded on FIRST visit (locked
+    D-5 — history resets on every page switch): after the batch, the page
+    carries a pending pre-batch image; navigating there pushes exactly one
+    image-only record, Ctrl+Z restores the pre-batch bytes, the seed is
+    consumed, and a second visit adds nothing."""
+    window = _make_window(qtbot, tmp_path)
+    page_a, page_b = _load_two_pages(window, tmp_path)
+    pre1 = np.full((16, 16, 3), 200, dtype=np.uint8)
+    window.image_files[1].current_image = pre1.copy()
+
+    graded1 = np.full((16, 16, 3), 44, dtype=np.uint8)
+    window._on_batch_level_finished(
+        {"results": [(1, graded1)], "skipped": [], "failed": [], "total": 1}
+    )
+    assert np.array_equal(window.image_files[1].current_image, graded1)
+    assert 1 in window._pending_level_undo
+    assert np.array_equal(window._pending_level_undo[1], pre1)
+
+    # First visit: the seed pops after the display load -> ONE record.
+    window.file_table.select_path(page_b)
+    window.on_page_selected(page_b)
+    assert np.array_equal(window.canvas.get_image_numpy(), graded1)
+    assert len(window.history._image_undo) == 1
+    assert window.history.can_undo()
+    assert 1 not in window._pending_level_undo  # consumed
+
+    window.on_undo()
+    assert np.array_equal(window.canvas.get_image_numpy(), pre1)
+
+    # Second visit: no new record (universal per-page undo semantics).
+    window.file_table.select_path(page_a)
+    window.on_page_selected(page_a)
+    window.file_table.select_path(page_b)
+    window.on_page_selected(page_b)
+    assert not window.history.can_undo()
+    assert window._pending_level_undo == {}
+
+
+@pytest.mark.gui
+def test_batch_level_selected_scope_targets_only_selection(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """The options dialog's Selected scope resolves through
+    file_table.selected_paths() to exactly the selected indices (in
+    model order); All resolves to every index."""
+    from PySide6.QtCore import QItemSelectionModel
+    from PySide6.QtWidgets import QDialog
+
+    from manga_ai_studio.gui import curves_dialog as cd_mod
+    from manga_ai_studio.gui.curves_dialog import CurvesDialog
+
+    window = _make_window(qtbot, tmp_path)
+    for name in ("page_a.png", "page_b.png", "page_c.png"):
+        img = QImage(12, 12, QImage.Format.Format_RGB32)
+        img.fill(QColor(120, 120, 120))
+        img.save(str(tmp_path / name))
+    window._load_folder(tmp_path)
+
+    sel = window.file_table.selectionModel()
+    model = window.file_table.model()
+    sel.setCurrentIndex(
+        model.index(2, 0), QItemSelectionModel.SelectionFlag.SelectCurrent
+    )
+    sel.select(model.index(0, 0), QItemSelectionModel.SelectionFlag.Select)
+
+    def _fake_curves_exec(dlg):
+        dlg.batch_requested = True
+        dlg.result_values = (list(_LEVEL_MASTER), {"R": [], "G": [], "B": []})
+        dlg.result_gray = (False, "luminance")
+        return QDialog.DialogCode.Accepted
+
+    class _FakeOptions:
+        def __init__(self, parent, total_pages, selected_count,
+                     current_page_is_color, remembered):
+            _FakeOptions.last_ctor = {
+                "total_pages": total_pages,
+                "selected_count": selected_count,
+                "current_page_is_color": current_page_is_color,
+                "remembered": dict(remembered),
+            }
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        result_values = {
+            "scope": "selected",
+            "skip_color": False,
+            "gray_enabled": False,
+            "gray_mode": "luminance",
+        }
+
+    captured: dict = {}
+    monkeypatch.setattr(CurvesDialog, "exec", _fake_curves_exec)
+    monkeypatch.setattr(cd_mod, "_BatchLevelOptionsDialog", _FakeOptions)
+    monkeypatch.setattr(
+        window,
+        "_dispatch_batch_level",
+        lambda scope, m, c, g, gm, sc: captured.update(scope=list(scope)),
+    )
+    window._on_curves()
+
+    assert _FakeOptions.last_ctor["selected_count"] == 2
+    assert _FakeOptions.last_ctor["total_pages"] == 3
+    assert captured["scope"] == [0, 2]
+
+    # All scope: every index.
+    _FakeOptions.result_values = {
+        "scope": "all",
+        "skip_color": False,
+        "gray_enabled": False,
+        "gray_mode": "luminance",
+    }
+    window._on_curves()
+    assert captured["scope"] == [0, 1, 2]
+
+
+@pytest.mark.gui
+def test_batch_level_pending_seeds_cleared_at_session_swap(
+    qtbot, tmp_path
+) -> None:
+    """Stale seeds never outlive a session: every session-swap seam clears
+    _pending_level_undo (a seed indexed into the OLD list must never
+    deliver a foreign image onto a NEW session's page)."""
+    window = _make_window(qtbot, tmp_path)
+    _load_two_pages(window, tmp_path)
+    stale = np.full((16, 16, 3), 99, dtype=np.uint8)
+    window._pending_level_undo = {0: stale, 1: stale.copy()}
+    assert window._pending_level_undo
+
+    # A folder session swap (_set_pages) clears the seeds.
+    new_dir = tmp_path / "next"
+    new_dir.mkdir()
+    img = QImage(10, 10, QImage.Format.Format_RGB32)
+    img.fill(QColor(90, 90, 90))
+    img.save(str(new_dir / "page_x.png"))
+    window._load_folder(new_dir)
+    assert window._pending_level_undo == {}

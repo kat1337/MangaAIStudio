@@ -1452,3 +1452,294 @@ def test_gray_defaults_off_and_bare_dialog_inert(qtbot) -> None:
     bare._on_gray_toggled(True)  # must not crash
     assert bare._work_image is None
     assert bare._histograms["RGB"] is None
+
+
+# ===========================================================================
+# quick-261104-nar — Apply to All Pages: the options dialog + the entry
+# ===================================================================
+
+
+def _make_options_dialog(
+    qtbot,
+    total_pages=5,
+    selected_count=2,
+    current_page_is_color=True,
+    remembered=None,
+):
+    from manga_ai_studio.gui.curves_dialog import _BatchLevelOptionsDialog
+
+    dlg = _BatchLevelOptionsDialog(
+        None,
+        total_pages=total_pages,
+        selected_count=selected_count,
+        current_page_is_color=current_page_is_color,
+        remembered=(
+            remembered
+            if remembered is not None
+            else {"skip_color": True, "gray_enabled": False, "gray_mode": "luminance"}
+        ),
+    )
+    qtbot.addWidget(dlg)
+    return dlg
+
+
+@pytest.mark.gui
+def test_batch_level_options_dialog_defaults_and_theme(qtbot) -> None:
+    """Defaults (locked D-2/D-3): All scope checked, Selected enabled iff a
+    selection exists, skip-color ON, gray ON when the current page is color
+    (else the remembered choice, with its remembered mode), and the dialog
+    rides the canonical dark chrome — _DIALOG_QSS verbatim, with the
+    QComboBox/QCheckBox/QRadioButton blocks built from EXISTING tokens
+    only (zero new hex values)."""
+    from manga_ai_studio.gui.curves_dialog import _DIALOG_QSS
+
+    dlg = _make_options_dialog(qtbot, current_page_is_color=True)
+    assert dlg.objectName() == "curves_batch_options"
+    assert dlg.all_radio.isChecked()
+    assert dlg.selected_radio.isEnabled()  # selected_count=2
+    assert dlg.selected_radio.text() == "Selected pages only"
+    assert dlg.all_radio.text() == "All pages (5)"
+    assert dlg.skip_color_check.isChecked() is True
+    assert dlg.gray_check.isChecked() is True  # color page -> ON
+    assert dlg.gray_mode_combo.isEnabled()
+    assert dlg.gray_mode_combo.currentData() == "luminance"
+
+    # Empty selection: the Selected radio is disabled.
+    dlg2 = _make_options_dialog(qtbot, selected_count=0, current_page_is_color=True)
+    assert not dlg2.selected_radio.isEnabled()
+
+    # Not a color page: the remembered choice wins (mode included).
+    dlg3 = _make_options_dialog(
+        qtbot,
+        current_page_is_color=False,
+        remembered={"skip_color": True, "gray_enabled": True, "gray_mode": "R"},
+    )
+    assert dlg3.gray_check.isChecked() is True
+    assert dlg3.gray_mode_combo.currentData() == "R"
+
+    # Theme contract: rides _DIALOG_QSS verbatim; the new control blocks
+    # exist; the hex-token set gains NOTHING (existing tokens only).
+    assert dlg.styleSheet() == _DIALOG_QSS
+    for block in ("QComboBox", "QCheckBox", "QRadioButton"):
+        assert block in _DIALOG_QSS, f"the {block} QSS block must exist"
+    import re
+
+    hexes = set(re.findall(r"#[0-9a-fA-F]{6}\b", _DIALOG_QSS))
+    assert hexes <= {
+        "#232328",
+        "#2d2d33",
+        "#34343c",
+        "#3a3a42",
+        "#9a9aa2",
+        "#e8e8ea",
+        "#00d4ff",
+    }, f"zero new hex tokens allowed, saw {sorted(hexes)}"
+
+
+@pytest.mark.gui
+def test_batch_level_options_dialog_pure_collector(qtbot) -> None:
+    """Pure collector: OK stores the exact result_values dict and accepts;
+    Cancel/reject stores NOTHING (result_values stays None) — the
+    LoadTranslationsDialog precedent."""
+    dlg = _make_options_dialog(qtbot)
+    assert dlg.result_values is None
+
+    # Change every choice, then OK.
+    dlg.selected_radio.setChecked(True)
+    dlg.skip_color_check.setChecked(False)
+    dlg.gray_check.setChecked(True)
+    dlg.gray_mode_combo.setCurrentIndex(2)  # "G"
+    QTest.mouseClick(dlg.ok_btn, Qt.MouseButton.LeftButton)
+
+    assert dlg.result() == QDialog.DialogCode.Accepted
+    assert dlg.result_values == {
+        "scope": "selected",
+        "skip_color": False,
+        "gray_enabled": True,
+        "gray_mode": "G",
+    }
+
+    # Cancel: nothing stored.
+    dlg2 = _make_options_dialog(qtbot)
+    QTest.mouseClick(dlg2.cancel_btn, Qt.MouseButton.LeftButton)
+    assert dlg2.result() == QDialog.DialogCode.Rejected
+    assert dlg2.result_values is None
+
+
+@pytest.mark.gui
+def test_batch_level_remembered_choices_via_qsettings_ini(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """The MainWindow reads the remembered keys from _settings() BEFORE
+    opening the options dialog (skip-color / gray-enabled / gray-mode —
+    scope is transient) and persists the CHOSEN keys after accept; the
+    dialog's grading gray (result_gray ON) is the freshest remembered
+    choice (the D-4 tail: what was graded is what the batch applies)."""
+    from PySide6.QtCore import QSettings
+    from PySide6.QtWidgets import QDialog
+
+    from manga_ai_studio.gui import curves_dialog as cd_mod
+
+    # A GRAY current page: is_likely_color -> False (remembered wins).
+    gray_folder = tmp_path / "graychapter"
+    gray_folder.mkdir(parents=True, exist_ok=True)
+    arr = np.full((20, 16, 3), 120, dtype=np.uint8)
+    PILImage.fromarray(arr).save(gray_folder / "page_01.png")
+    pm = ProfileManager(tmp_path / "config")
+    window = MainWindow(pm)
+    qtbot.addWidget(window)
+    window._load_folder(gray_folder)
+    QApplication.processEvents()
+
+    ini = tmp_path / "settings.ini"
+    pre = QSettings(str(ini), QSettings.Format.IniFormat)
+    pre.setValue("curvesBatchSkipColor", False)
+    pre.setValue("curvesBatchGrayEnabled", True)
+    pre.setValue("curvesBatchGrayMode", "G")
+    del pre
+    monkeypatch.setattr(
+        MainWindow,
+        "_settings",
+        lambda self: QSettings(str(ini), QSettings.Format.IniFormat),
+    )
+
+    def _fake_curves_exec(dlg):
+        dlg.batch_requested = True
+        dlg.result_values = (
+            [(0, 0), (128, 90), (255, 255)],
+            {"RGB": [(0, 0), (255, 255)], "R": [], "G": [], "B": []},
+        )
+        dlg.result_gray = (False, "luminance")  # graded WITHOUT gray
+        return QDialog.DialogCode.Accepted
+
+    ctor_calls: list = []
+
+    class _FakeOptions:
+        def __init__(self, parent, total_pages, selected_count,
+                     current_page_is_color, remembered):
+            ctor_calls.append(
+                {
+                    "total_pages": total_pages,
+                    "selected_count": selected_count,
+                    "current_page_is_color": current_page_is_color,
+                    "remembered": dict(remembered),
+                }
+            )
+
+        def exec(self):
+            return QDialog.DialogCode.Accepted
+
+        result_values = {
+            "scope": "all",
+            "skip_color": True,
+            "gray_enabled": False,
+            "gray_mode": "luminance",
+        }
+
+    dispatched: list = []
+    monkeypatch.setattr(CurvesDialog, "exec", _fake_curves_exec)
+    monkeypatch.setattr(cd_mod, "_BatchLevelOptionsDialog", _FakeOptions)
+    monkeypatch.setattr(
+        window,
+        "_dispatch_batch_level",
+        lambda *a, **k: dispatched.append(a),
+    )
+    window._on_curves()
+
+    # The remembered dict handed to the dialog = the ini values (the page
+    # is not color; the dialog graded without gray).
+    assert ctor_calls[0]["current_page_is_color"] is False
+    assert ctor_calls[0]["remembered"] == {
+        "skip_color": False,
+        "gray_enabled": True,
+        "gray_mode": "G",
+    }
+    assert dispatched, "an accepted options dialog must dispatch"
+
+    # The chosen keys persist; scope never does.
+    post = QSettings(str(ini), QSettings.Format.IniFormat)
+    assert post.value("curvesBatchSkipColor") in (True, "true")
+    assert post.value("curvesBatchGrayEnabled") in (False, "false")
+    assert post.value("curvesBatchGrayMode") == "luminance"
+    assert "scope" not in post.allKeys()
+
+    # D-4 tail: grading WITH gray makes the grading state the freshest
+    # remembered choice (even when the ini says gray off).
+    pre2 = QSettings(str(ini), QSettings.Format.IniFormat)
+    pre2.setValue("curvesBatchGrayEnabled", False)
+    del pre2
+
+    def _fake_curves_exec_gray(dlg):
+        dlg.batch_requested = True
+        dlg.result_values = ([(0, 0), (255, 255)], {"RGB": [], "R": [], "G": [], "B": []})
+        dlg.result_gray = (True, "R")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(CurvesDialog, "exec", _fake_curves_exec_gray)
+    window._on_curves()
+    assert ctor_calls[-1]["remembered"] == {
+        "skip_color": True,  # re-persisted by the first accept
+        "gray_enabled": True,  # the grading gray wins
+        "gray_mode": "R",
+    }
+
+
+@pytest.mark.gui
+def test_apply_to_all_closes_with_batch_requested_and_rejected_options_apply_nothing(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """The entry button stores result_values + result_gray, flags
+    batch_requested and accept()s; when the options dialog is REJECTED the
+    MainWindow applies NOTHING: the canvas keeps the restored pre-dialog
+    base, no undo entry, no flash, no dispatch."""
+    from PySide6.QtWidgets import QDialog
+
+    from manga_ai_studio.gui import curves_dialog as cd_mod
+
+    # Part A: the button's own contract on a standalone dialog.
+    page = _halves_page(60, 60, 30, 220)
+    dlg = _make_pick_dialog(qtbot, page, [30])
+    _deliver_pick(dlg, "black")
+    accepted: list = []
+    dlg.accept = lambda: accepted.append(True)  # type: ignore[method-assign]
+    QTest.mouseClick(dlg.apply_all_btn, Qt.MouseButton.LeftButton)
+    assert accepted == [True]
+    assert dlg.batch_requested is True
+    master, channels = dlg.result_values
+    assert (30, 0) in master  # the payload carries the graded curve
+    assert dlg.result_gray == (False, "luminance")
+
+    # Part B: the window flow with a REJECTED options dialog.
+    window = _window_with_page(qtbot, tmp_path)
+    pre = window.canvas.get_image_numpy().copy()
+
+    def _fake_curves_exec(d):
+        d.curve_widget._points = list(BRIGHTEN)
+        d._refresh()  # the live preview mutated the canvas mid-dialog
+        d._request_batch()  # the real button handler
+        assert d.batch_requested is True
+        return QDialog.DialogCode.Accepted
+
+    class _RejectedOptions:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def exec(self):
+            return QDialog.DialogCode.Rejected
+
+    dispatched: list = []
+    monkeypatch.setattr(CurvesDialog, "exec", _fake_curves_exec)
+    monkeypatch.setattr(cd_mod, "_BatchLevelOptionsDialog", _RejectedOptions)
+    monkeypatch.setattr(
+        window,
+        "_dispatch_batch_level",
+        lambda *a, **k: dispatched.append(a),
+    )
+    window._on_curves()
+    QApplication.processEvents()
+
+    assert dispatched == []  # nothing dispatched
+    assert np.array_equal(window.canvas.get_image_numpy(), pre)  # base restored
+    assert not window.history.can_undo()  # no undo entry
+    assert "Applied Curves" not in window.status_bar_left.text()  # no flash
+    assert window.image_files[0].geometry_altered is False

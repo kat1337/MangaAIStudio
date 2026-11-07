@@ -66,7 +66,10 @@ class FileTable(QListView):
         self.setResizeMode(QListView.ResizeMode.Adjust)
         self.setIconSize(QSize(THUMBNAIL_SIZE, THUMBNAIL_SIZE))
         self.setUniformItemSizes(True)
-        self.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        # quick-261104-nar: ExtendedSelection — the Curves "Apply to All
+        # Pages…" Selected scope accumulates a multi-selection (Ctrl+click;
+        # `clicked` still emits per row so navigation follows the click).
+        self.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
         self.setSelectionBehavior(QListView.SelectionBehavior.SelectRows)
         self.setDragDropMode(QListView.DragDropMode.DropOnly)
         self.setAcceptDrops(True)
@@ -134,12 +137,32 @@ class FileTable(QListView):
         return self._model.data(idx, Qt.ItemDataRole.UserRole)
 
     def select_path(self, path: Path) -> None:
-        """Select the row carrying ``path`` (used by MainWindow to sync)."""
+        """Select the row carrying ``path`` (used by MainWindow to sync).
+
+        Keeps ClearAndSelect semantics (``setCurrentIndex``'s default
+        command) so session loads still land on exactly one row even under
+        ExtendedSelection (quick-261104-nar).
+        """
         for row in range(self._model.rowCount()):
             idx = self._model.index(row, 0)
             if self._model.data(idx, Qt.ItemDataRole.UserRole) == path:
                 self.setCurrentIndex(idx)
                 return
+
+    def selected_paths(self) -> list[Path]:
+        """The paths of every selected row, in MODEL order (quick-261104-nar).
+
+        Rows are natsorted at populate; ``selectedIndexes()`` returns them
+        in selection order, so the rows are re-sorted — the Curves
+        "Selected pages only" batch scope targets pages in chapter order
+        regardless of the click order that built the selection.
+        """
+        paths: list[Path] = []
+        for idx in sorted(self.selectedIndexes(), key=lambda i: i.row()):
+            data = self._model.data(idx, Qt.ItemDataRole.UserRole)
+            if isinstance(data, Path):
+                paths.append(data)
+        return paths
 
     # ------------------------------------------------------------------ slots
     def _on_clicked(self, index: QModelIndex) -> None:

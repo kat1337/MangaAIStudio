@@ -69,6 +69,12 @@ from typing import TYPE_CHECKING
 
 from manga_ai_studio.adapters.factory import backend_factory
 from manga_ai_studio.core.image_io import passthrough_original, save_image_optimized
+from manga_ai_studio.core.image_ops import (
+    COLOR_SPREAD_THRESHOLD,
+    curves_page,
+    is_likely_color,
+    to_grayscale,
+)
 from manga_ai_studio.core.inpaint_patching import inpaint_patches
 from manga_ai_studio.core.mask_planes import pack_binary, unpack_binary
 
@@ -540,3 +546,94 @@ def batch_detect_and_clean(
         progress_callback=progress_callback,
         abort_flag=abort_flag,
     )
+
+
+def batch_level_pages(
+    pages: list[tuple[int, str, np.ndarray]],
+    master_points: list[tuple[int, int]],
+    channel_points: dict[str, list[tuple[int, int]]],
+    convert_gray: bool,
+    gray_mode: str,
+    skip_color: bool,
+    color_threshold: float = COLOR_SPREAD_THRESHOLD,
+    progress_callback=None,
+    abort_flag=None,
+) -> dict:
+    """Batch leveling loop (quick-261104-nar, locked D-6): grade one
+    representative page in the Curves dialog, push that curve to many
+    pages.
+
+    Per page — in THIS order (locked D-3): an optional
+    ``image_ops.to_grayscale(page, gray_mode)`` FIRST, then
+    ``image_ops.curves_page`` (gray → curve, every batch page AND the
+    preview agree). ``skip_color`` runs the cheap
+    ``image_ops.is_likely_color(page, color_threshold)`` heuristic PER PAGE
+    inside the loop (color covers/inserts are skipped and named in
+    ``skipped`` — a mis-set threshold is immediately visible in the
+    completion copy).
+
+    Body is numpy/Python ONLY — no Qt objects cross the thread boundary
+    (the lazy ``Abort`` import pulls a bare Exception subclass, never a Qt
+    type). Discipline mirrors ``_run_batch_task``: abort checked at the
+    LOOP TOP ONLY (D-09 — a cancel lands strictly between pages),
+    ``(percent, name)`` progress at the loop top (D-10), and per-page
+    failure isolation (D-04 — a bad page lands in ``failed`` with its
+    name + error string, the loop continues).
+
+    ``pages`` are pre-materialized ``(index, name, pixels)`` tuples handed
+    over by the MainWindow dispatch (the GUI thread owns materialization —
+    lazy ``.mas`` state must never resolve on the worker). Inputs are
+    never mutated; every result array is fresh (``curves_page``/`
+    ``to_grayscale`` both return detached copies — Pitfall 2).
+
+    ``progress_callback`` / ``abort_flag`` are the LAST two kwargs with
+    ``None`` defaults — the Worker auto-injection contract
+    (worker_thread.py:103-140); direct headless calls default them to
+    None. Returns ``{"results": [(idx, ndarray)], "skipped": [names],
+    "failed": [(name, err)], "total": n}``; raises ``Abort`` when the
+    cancel flag is set at a page boundary.
+    """
+    # The lazy Abort import keeps this module import Qt-free (the
+    # _run_batch_task pattern); the class itself is a bare Exception.
+    try:
+        from manga_ai_studio.gui.worker_thread import Abort as _LevelAbort
+    except ImportError:
+        class _LevelAbort(Exception):  # type: ignore
+            pass
+
+    results: list[tuple[int, np.ndarray]] = []
+    skipped: list[str] = []
+    failed: list[tuple[str, str]] = []
+    total = len(pages)
+
+    for i, (idx, name, pixels) in enumerate(pages):
+        # D-09 / Pitfall 4: abort at the loop TOP ONLY — a page whose work
+        # started always completes, so no page is ever half-graded.
+        if abort_flag is not None and abort_flag.get():
+            raise _LevelAbort()
+
+        # D-10: per-page progress (percent, page_name) at the loop top.
+        if progress_callback is not None:
+            percent = int(i / total * 100) if total else 0
+            progress_callback.emit((percent, name))
+
+        # D-04: per-page failure is non-fatal — logged, recorded, loop runs on.
+        try:
+            if skip_color and is_likely_color(pixels, color_threshold):
+                skipped.append(name)
+                continue
+            out = pixels
+            if convert_gray:
+                out = to_grayscale(out, gray_mode)
+            out = curves_page(out, master_points, channel_points)
+            results.append((idx, out))
+        except Exception as exc:
+            logger.error(f"Batch leveling failed for page '{name}': {exc}")
+            failed.append((name, str(exc)))
+
+    return {
+        "results": results,
+        "skipped": skipped,
+        "failed": failed,
+        "total": total,
+    }
