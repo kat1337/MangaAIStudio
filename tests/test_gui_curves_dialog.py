@@ -300,9 +300,16 @@ def test_dialog_defaults(qtbot) -> None:
 
 @pytest.mark.gui
 def test_dialog_font_14px(qtbot) -> None:
-    """D-12: the Curves dialog ships at 14px Body from birth (A4)."""
+    """D-12: the Curves dialog ships at 14px Body from birth (A4).
+
+    The REQUESTED pixel size is the contract (setFont/setPixelSize) and is
+    asserted unconditionally. The QFontInfo leg pins what the platform's
+    font engine actually resolves and only runs where a font engine exists
+    — the offscreen test platform has none (QFontInfo.pixelSize() is -1)."""
     dlg = _make_dialog(qtbot)
-    assert QFontInfo(dlg.font()).pixelSize() == 14
+    assert dlg.font().pixelSize() == 14
+    if QGuiApplication.platformName() != "offscreen":
+        assert QFontInfo(dlg.font()).pixelSize() == 14
 
 
 @pytest.mark.gui

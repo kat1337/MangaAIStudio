@@ -945,6 +945,7 @@ def test_hint_label_count(qtbot) -> None:
 # ===========================================================================
 
 
+@pytest.mark.needs_real_platform
 @pytest.mark.gui
 def test_set_as_default_button_emits_family(qtbot) -> None:
     """G-07-3: the Font row's Set-as-Default button emits
@@ -974,6 +975,7 @@ def test_set_as_default_button_emits_family(qtbot) -> None:
     assert captured == ["Yu Gothic UI"], "a Mixed click must emit nothing"
 
 
+@pytest.mark.needs_real_platform
 @pytest.mark.gui
 def test_set_as_default_writes_key_and_flashes_status(
     qtbot, tmp_path, monkeypatch

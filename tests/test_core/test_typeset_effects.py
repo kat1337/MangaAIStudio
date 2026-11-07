@@ -234,6 +234,7 @@ def test_effects_glow_halo(qapp) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.needs_real_platform
 @pytest.mark.unit
 def test_effects_shadow_offset(qapp) -> None:
     """Shadow on (offset 4,4 > radius 0): silhouette pixels appear at the

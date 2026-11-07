@@ -294,6 +294,7 @@ def test_export_action_gating(qtbot, tmp_path) -> None:
 # ===========================================================================
 
 
+@pytest.mark.needs_real_platform
 @pytest.mark.gui
 def test_typeset_export_action(qtbot, tmp_path, monkeypatch) -> None:
     """File -> Export Typeset… writes the D-03 sidecar with the styled text.

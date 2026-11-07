@@ -283,6 +283,7 @@ def test_rotate_commit_undo_restores_prior_angle(qtbot, tmp_path) -> None:
     )
 
 
+@pytest.mark.needs_real_platform
 @pytest.mark.gui
 def test_rotation_rendered_overlay_matches_bake_pixels(qtbot) -> None:
     """D-01 canvas ≡ bake for a ROTATED box: compositing the overlay pixmap
@@ -969,6 +970,7 @@ def _assert_transparent_margin(alpha: np.ndarray) -> None:
 
 
 @pytest.mark.gui
+@pytest.mark.needs_real_platform
 @pytest.mark.skipif(
     not MANGO_PATH.is_file(), reason="user-local Mango font not installed"
 )
@@ -1018,6 +1020,7 @@ def test_measured_overlay_keeps_margin_on_any_font() -> None:
     _assert_transparent_margin(_alpha_plane(pm.toImage()))
 
 
+@pytest.mark.needs_real_platform
 @pytest.mark.gui
 @pytest.mark.parametrize("angle", [0.0, 40.0])
 def test_measured_render_placement_matches_bake_pixels(qtbot, angle: float) -> None:

@@ -389,6 +389,7 @@ def test_vertical_wrap_at_height(qapp) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.needs_real_platform
 @pytest.mark.unit
 def test_vertical_rotated_advance(qapp) -> None:
     """G-07-1 (user override): Latin letters/digits place UPRIGHT — the
