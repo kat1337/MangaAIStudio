@@ -692,13 +692,23 @@ def _native_crash_report(exception_pointers: int | None) -> str:
     start = 0
     while start < len(frames) and frames[start][1] in _REPORTER_NOISE:
         start += 1
-    end = start
-    while end < len(frames) and frames[end][1] in _DISPATCH_RUN:
-        end += 1
-    if end < len(frames):
-        collapsed, body = end - start, frames[end:]
+    if start < len(frames):
+        end = start
+        while end < len(frames) and frames[end][1] in _DISPATCH_RUN:
+            end += 1
+        if end < len(frames):
+            collapsed, body = end - start, frames[end:]
+        else:
+            collapsed, body = 0, frames[start:]
     else:
-        collapsed, body = 0, frames[start:]
+        # EVERY captured frame is reporter trampoline/python-interpreter
+        # noise — a pure-Python caller chain under an alternate entry
+        # stack (observed in pytest-xdist workers: the whole thread is
+        # libffi/_ctypes/python314). A crash report must never claim
+        # frames were not captured when 62 of them exist: keep them
+        # UN-elided; the noise heuristic simply has nothing real to strip
+        # from this shape.
+        collapsed, body = 0, frames
 
     lines = [header, "Native stack (innermost first):"]
     if collapsed:

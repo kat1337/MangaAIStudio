@@ -316,6 +316,30 @@ def test_native_crash_report_sigabrt_text_and_stack() -> None:
 
 @_win_only
 @pytest.mark.unit
+def test_native_crash_report_pure_noise_stack_still_shows_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stack where EVERY frame is reporter-noise (the pure-Python caller
+    chain shape seen in pytest-xdist workers: libffi/_ctypes/python314
+    only) must still be REPORTED un-elided — never '<no native frames
+    captured>' for a stack that was actually captured (quick-261104-nar
+    follow-up: the old all-noise elision swallowed 62 real frames)."""
+    noise = [
+        (f"{mod}!+0x{0x1000 * (i + 1):08X}", mod, 0)
+        for i, mod in enumerate(
+            ["libffi-8.dll", "_ctypes.pyd", "python314.dll"] * 7
+        )
+    ]
+    monkeypatch.setattr(diagnostics, "_native_stack", lambda apis: noise)
+    report = diagnostics._native_crash_report(None)
+    assert "Native abort (SIGABRT)" in report
+    assert "<no native frames captured>" not in report
+    assert "elided" not in report
+    assert report.count("python314.dll!+") == 7  # all 21 frames shown
+
+
+@_win_only
+@pytest.mark.unit
 def test_native_crash_report_decodes_access_violation() -> None:
     """A fabricated AV EXCEPTION_POINTERS decodes code, access type, and module."""
     import ctypes
