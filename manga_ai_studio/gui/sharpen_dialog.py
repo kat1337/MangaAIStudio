@@ -178,14 +178,24 @@ class SharpenDialog(QDialog):
         self.helper_label.setWordWrap(True)
         root.addWidget(self.helper_label)
 
-        # [Cancel] [Apply] (Apply default, accent border per the QSS).
+        # [Apply to All Pages…] [Cancel] [Apply] (Apply default, accent
+        # border per the QSS). The batch entry lives INSIDE the dialog —
+        # tune here, push everywhere (the Curves dialog's quick-261104-nar
+        # pattern). NOT the default button (plain Apply keeps that).
         buttons = QHBoxLayout()
+        self.apply_all_btn = QPushButton("Apply to All Pages\u2026", self)
+        self.apply_all_btn.setToolTip(
+            "Push these sharpen settings to many pages in batch "
+            "(options, progress, cancel)."
+        )
+        self.apply_all_btn.clicked.connect(self._request_batch)
         self.cancel_btn = QPushButton("Cancel", self)
         self.cancel_btn.clicked.connect(self.reject)
         self.apply_btn = QPushButton("Apply", self)
         self.apply_btn.setDefault(True)
         self.apply_btn.clicked.connect(self._on_apply)
         buttons.addStretch(1)
+        buttons.addWidget(self.apply_all_btn)
         buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.apply_btn)
         root.addLayout(buttons)
@@ -211,6 +221,9 @@ class SharpenDialog(QDialog):
             self.threshold_spin.value(),
             self.edge_combo.currentIndex(),
         )
+        # Apply-to-All-Pages flag (the Curves batch pattern): only
+        # _request_batch ever sets it — a plain Apply/cancel stays False.
+        self.batch_requested = False
 
         # The initial preview frame (debounced like every other render).
         self._on_parameter_changed()
@@ -251,4 +264,19 @@ class SharpenDialog(QDialog):
             int(self.threshold_spin.value()),
             int(self.edge_combo.currentIndex()),
         )
+        self.accept()
+
+    def _request_batch(self) -> None:
+        """Apply to All Pages… (the Curves batch pattern): store the SAME
+        payload Apply stores, flag ``batch_requested`` and accept — the
+        MainWindow then opens the options dialog and dispatches the batch.
+        The canvas restore + NO single-page apply happen on the MainWindow
+        side; a rejected options dialog applies nothing."""
+        self.result_values = (
+            int(self.amount_spin.value()),
+            int(self.radius_spin.value()),
+            int(self.threshold_spin.value()),
+            int(self.edge_combo.currentIndex()),
+        )
+        self.batch_requested = True
         self.accept()

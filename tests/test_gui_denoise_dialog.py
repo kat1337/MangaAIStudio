@@ -871,3 +871,31 @@ def test_zoom_and_pane_compose_region_equals_pane_over_zoom(
     )
     assert dlg._loupe_origin == (0, 0)
     assert len(fake_denoise.calls) == 0, "math-only: no render ever kicked"
+
+
+@pytest.mark.gui
+def test_denoise_dialog_apply_to_all_pages_button_contract(qtbot) -> None:
+    """The batch entry (the Curves quick-261104-nar pattern): the button is
+    present and NOT the default button (plain Apply keeps that), at rest
+    ``batch_requested`` is False, and clicking it stores the SAME 4-tuple
+    payload Apply stores, flags ``batch_requested`` and accepts."""
+    page = _big_grain_page(240, 320, seed=7)
+    dlg = DenoiseDialog(page_image=page, preview_callback=lambda _f: None)
+    qtbot.addWidget(dlg)
+    dlg._preview_timer.stop()  # math-only: no render ever kicks
+    assert dlg.batch_requested is False
+    assert dlg.apply_btn.isDefault()
+    assert not dlg.apply_all_btn.isDefault()
+
+    dlg.strength_spin.setValue(24)
+    dlg.color_strength_spin.setValue(8)
+    dlg._preview_timer.stop()
+    accepted: list = []
+    dlg.accept = lambda: accepted.append(True)  # type: ignore[method-assign]
+    QTest.mouseClick(dlg.apply_all_btn, Qt.MouseButton.LeftButton)
+
+    assert accepted == [True]
+    assert dlg.batch_requested is True
+    assert dlg.result_values == (24, 8, 7, 21), (
+        "the batch request carries the exact Apply payload"
+    )

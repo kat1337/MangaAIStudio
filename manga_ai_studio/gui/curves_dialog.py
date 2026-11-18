@@ -1407,7 +1407,9 @@ class _BatchLevelOptionsDialog(QDialog):
     grayscale first" checkbox with its Luminance/R/G/B mode combo (default
     ON iff the current page is color — computed by the caller with
     ``image_ops.is_likely_color`` — else the remembered choice read from
-    QSettings by the MainWindow).
+    QSettings by the MainWindow). ``op_noun`` ("curve" default) names the
+    op in the scope label / gray tooltip / objectName so the Denoise and
+    Sharpen batch tails reuse this ONE collector with correct copy.
 
     PURE COLLECTOR (the LoadTranslationsDialog precedent): OK stores
     ``result_values = {"scope": "all"|"selected", "skip_color": bool,
@@ -1428,10 +1430,11 @@ class _BatchLevelOptionsDialog(QDialog):
         selected_count: int,
         current_page_is_color: bool,
         remembered: dict | None = None,
+        op_noun: str = "curve",
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Apply to All Pages")
-        self.setObjectName("curves_batch_options")
+        self.setObjectName(f"{op_noun}_batch_options")
         self.setModal(True)
 
         remembered = dict(remembered or {})
@@ -1452,7 +1455,7 @@ class _BatchLevelOptionsDialog(QDialog):
         root.setSpacing(8)
 
         # ---- scope (locked D-2) ------------------------------------------
-        scope_label = QLabel("Apply the curve to:", self)
+        scope_label = QLabel(f"Apply the {op_noun} to:", self)
         scope_label.setObjectName("helper_label")
         root.addWidget(scope_label)
         self.all_radio = QRadioButton(f"All pages ({total_pages})", self)
@@ -1479,8 +1482,8 @@ class _BatchLevelOptionsDialog(QDialog):
         self.gray_check = QCheckBox("Convert to grayscale first", self)
         self.gray_check.setChecked(gray_default)
         self.gray_check.setToolTip(
-            "Grayscale every page BEFORE the curve (8-bit; Luminance or a "
-            "single channel — the stain-buster)."
+            f"Grayscale every page BEFORE the {op_noun} (8-bit; Luminance "
+            "or a single channel — the stain-buster)."
         )
         self.gray_mode_combo = QComboBox(self)
         for label, mode in self._MODES:

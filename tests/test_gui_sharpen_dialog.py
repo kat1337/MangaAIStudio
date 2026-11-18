@@ -316,3 +316,33 @@ def test_sharpen_dialog_finished_stops_debounce_timer(qtbot) -> None:
     assert len(frames) == initial_count, (
         "no preview render may fire after the dialog has finished"
     )
+
+
+@pytest.mark.gui
+def test_sharpen_dialog_apply_to_all_pages_button_contract(qtbot) -> None:
+    """The batch entry (the Curves quick-261104-nar pattern): the button is
+    present and NOT the default button (plain Apply keeps that), at rest
+    ``batch_requested`` is False, and clicking it stores the SAME pure-int
+    4-tuple payload Apply stores, flags ``batch_requested`` and accepts."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    page = _big_grain_page(240, 320, seed=7)
+    frames: list[np.ndarray] = []
+    dlg = SharpenDialog(page_image=page, preview_callback=frames.append)
+    qtbot.addWidget(dlg)
+    assert dlg.batch_requested is False
+    assert dlg.apply_btn.isDefault()
+    assert not dlg.apply_all_btn.isDefault()
+
+    dlg.amount_spin.setValue(90)
+    dlg.radius_spin.setValue(12)
+    accepted: list = []
+    dlg.accept = lambda: accepted.append(True)  # type: ignore[method-assign]
+    QTest.mouseClick(dlg.apply_all_btn, Qt.MouseButton.LeftButton)
+
+    assert accepted == [True]
+    assert dlg.batch_requested is True
+    assert dlg.result_values == (90, 12, 6, 1), (
+        "the batch request carries the exact Apply payload"
+    )

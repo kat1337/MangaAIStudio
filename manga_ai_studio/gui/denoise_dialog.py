@@ -451,14 +451,24 @@ class DenoiseDialog(QDialog):
         self.preview_note.setObjectName("helper_label")
         root.addWidget(self.preview_note)
 
-        # [Cancel] [Apply] (Apply default, accent border per the QSS).
+        # [Apply to All Pages…] [Cancel] [Apply] (Apply default, accent
+        # border per the QSS). The batch entry lives INSIDE the dialog —
+        # tune here, push everywhere (the Curves dialog's quick-261104-nar
+        # pattern). NOT the default button (plain Apply keeps that).
         buttons = QHBoxLayout()
+        self.apply_all_btn = QPushButton("Apply to All Pages\u2026", self)
+        self.apply_all_btn.setToolTip(
+            "Push these denoise settings to many pages in batch "
+            "(options, progress, cancel)."
+        )
+        self.apply_all_btn.clicked.connect(self._request_batch)
         self.cancel_btn = QPushButton("Cancel", self)
         self.cancel_btn.clicked.connect(self.reject)
         self.apply_btn = QPushButton("Apply", self)
         self.apply_btn.setDefault(True)
         self.apply_btn.clicked.connect(self._on_apply)
         buttons.addStretch(1)
+        buttons.addWidget(self.apply_all_btn)
         buttons.addWidget(self.cancel_btn)
         buttons.addWidget(self.apply_btn)
         root.addLayout(buttons)
@@ -490,6 +500,9 @@ class DenoiseDialog(QDialog):
             self.template_window_spin.value(),
             self.search_window_spin.value(),
         )
+        # Apply-to-All-Pages flag (the Curves batch pattern): only
+        # _request_batch ever sets it — a plain Apply/cancel stays False.
+        self.batch_requested = False
 
         # The initial preview frame (debounced like every other render).
         # (The zoom/pane combos are unwired until after this point — the
@@ -765,4 +778,19 @@ class DenoiseDialog(QDialog):
             self.template_window_spin.value(),
             self.search_window_spin.value(),
         )
+        self.accept()
+
+    def _request_batch(self) -> None:
+        """Apply to All Pages… (the Curves batch pattern): store the SAME
+        payload Apply stores, flag ``batch_requested`` and accept — the
+        MainWindow then opens the options dialog and dispatches the batch.
+        The canvas restore + NO single-page apply happen on the MainWindow
+        side; a rejected options dialog applies nothing."""
+        self.result_values = (
+            self.strength_spin.value(),
+            self.color_strength_spin.value(),
+            self.template_window_spin.value(),
+            self.search_window_spin.value(),
+        )
+        self.batch_requested = True
         self.accept()

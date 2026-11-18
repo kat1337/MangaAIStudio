@@ -1501,7 +1501,7 @@ def test_batch_level_options_dialog_defaults_and_theme(qtbot) -> None:
     from manga_ai_studio.gui.curves_dialog import _DIALOG_QSS
 
     dlg = _make_options_dialog(qtbot, current_page_is_color=True)
-    assert dlg.objectName() == "curves_batch_options"
+    assert dlg.objectName() == "curve_batch_options"
     assert dlg.all_radio.isChecked()
     assert dlg.selected_radio.isEnabled()  # selected_count=2
     assert dlg.selected_radio.text() == "Selected pages only"
@@ -1623,13 +1623,14 @@ def test_batch_level_remembered_choices_via_qsettings_ini(
 
     class _FakeOptions:
         def __init__(self, parent, total_pages, selected_count,
-                     current_page_is_color, remembered):
+                     current_page_is_color, remembered, op_noun="curve"):
             ctor_calls.append(
                 {
                     "total_pages": total_pages,
                     "selected_count": selected_count,
                     "current_page_is_color": current_page_is_color,
                     "remembered": dict(remembered),
+                    "op_noun": op_noun,
                 }
             )
 

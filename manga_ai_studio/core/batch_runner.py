@@ -72,7 +72,9 @@ from manga_ai_studio.core.image_io import passthrough_original, save_image_optim
 from manga_ai_studio.core.image_ops import (
     COLOR_SPREAD_THRESHOLD,
     curves_page,
+    denoise_page,
     is_likely_color,
+    sharpen_page,
     to_grayscale,
 )
 from manga_ai_studio.core.inpaint_patching import inpaint_patches
@@ -629,6 +631,201 @@ def batch_level_pages(
             results.append((idx, out))
         except Exception as exc:
             logger.error(f"Batch leveling failed for page '{name}': {exc}")
+            failed.append((name, str(exc)))
+
+    return {
+        "results": results,
+        "skipped": skipped,
+        "failed": failed,
+        "total": total,
+    }
+
+
+def batch_denoise_pages(
+    pages: list[tuple[int, str, np.ndarray]],
+    strength: int,
+    color_filter_strength: int | None,
+    template_window_size: int,
+    search_window_size: int,
+    convert_gray: bool,
+    gray_mode: str,
+    skip_color: bool,
+    color_threshold: float = COLOR_SPREAD_THRESHOLD,
+    progress_callback=None,
+    abort_flag=None,
+) -> dict:
+    """Batch denoise loop (the quick-261104-nar Apply-to-All-Pages shape,
+    generalized to the Denoise tool): denoise one representative page in
+    the Denoise dialog, push those settings to many pages.
+
+    Per page — in THIS order (the locked D-3 discipline): an optional
+    ``image_ops.to_grayscale(page, gray_mode)`` FIRST, then
+    ``image_ops.denoise_page`` (gray → denoise, every batch page AND the
+    preview agree — and a gray page takes fastNlMeans' ~2x cheaper
+    single-plane path). ``skip_color`` runs the cheap
+    ``image_ops.is_likely_color(page, color_threshold)`` heuristic PER PAGE
+    inside the loop (color covers/inserts are skipped and named in
+    ``skipped`` — a mis-set threshold is immediately visible in the
+    completion copy).
+
+    Body is numpy/Python ONLY — no Qt objects cross the thread boundary
+    (the lazy ``Abort`` import pulls a bare Exception subclass, never a Qt
+    type). Discipline mirrors ``batch_level_pages``: abort checked at the
+    LOOP TOP ONLY (D-09 — a cancel lands strictly between pages),
+    ``(percent, name)`` progress at the loop top (D-10), and per-page
+    failure isolation (D-04 — a bad page lands in ``failed`` with its
+    name + error string, the loop continues).
+
+    ``pages`` are pre-materialized ``(index, name, pixels)`` tuples handed
+    over by the MainWindow dispatch (the GUI thread owns materialization —
+    lazy ``.mas`` state must never resolve on the worker). Inputs are
+    never mutated; every result array is fresh (``denoise_page``/
+    ``to_grayscale`` both return detached copies — Pitfall 2).
+
+    ``progress_callback`` / ``abort_flag`` are the LAST two kwargs with
+    ``None`` defaults — the Worker auto-injection contract
+    (worker_thread.py:103-140); direct headless calls default them to
+    None. Returns ``{"results": [(idx, ndarray)], "skipped": [names],
+    "failed": [(name, err)], "total": n}``; raises ``Abort`` when the
+    cancel flag is set at a page boundary.
+    """
+    # The lazy Abort import keeps this module import Qt-free (the
+    # _run_batch_task pattern); the class itself is a bare Exception.
+    try:
+        from manga_ai_studio.gui.worker_thread import Abort as _DenoiseAbort
+    except ImportError:
+        class _DenoiseAbort(Exception):  # type: ignore
+            pass
+
+    results: list[tuple[int, np.ndarray]] = []
+    skipped: list[str] = []
+    failed: list[tuple[str, str]] = []
+    total = len(pages)
+
+    for i, (idx, name, pixels) in enumerate(pages):
+        # D-09 / Pitfall 4: abort at the loop TOP ONLY — a page whose work
+        # started always completes, so no page is ever half-denoised.
+        if abort_flag is not None and abort_flag.get():
+            raise _DenoiseAbort()
+
+        # D-10: per-page progress (percent, page_name) at the loop top.
+        if progress_callback is not None:
+            percent = int(i / total * 100) if total else 0
+            progress_callback.emit((percent, name))
+
+        # D-04: per-page failure is non-fatal — logged, recorded, loop runs on.
+        try:
+            if skip_color and is_likely_color(pixels, color_threshold):
+                skipped.append(name)
+                continue
+            out = pixels
+            if convert_gray:
+                out = to_grayscale(out, gray_mode)
+            out = denoise_page(
+                out, strength, color_filter_strength,
+                template_window_size, search_window_size,
+            )
+            results.append((idx, out))
+        except Exception as exc:
+            logger.error(f"Batch denoising failed for page '{name}': {exc}")
+            failed.append((name, str(exc)))
+
+    return {
+        "results": results,
+        "skipped": skipped,
+        "failed": failed,
+        "total": total,
+    }
+
+
+def batch_sharpen_pages(
+    pages: list[tuple[int, str, np.ndarray]],
+    amount_pct: int,
+    radius_x10: int,
+    threshold: int,
+    edge_choice: int,
+    convert_gray: bool,
+    gray_mode: str,
+    skip_color: bool,
+    color_threshold: float = COLOR_SPREAD_THRESHOLD,
+    progress_callback=None,
+    abort_flag=None,
+) -> dict:
+    """Batch sharpen loop (the quick-261104-nar Apply-to-All-Pages shape,
+    generalized to the Sharpen tool): sharpen one representative page in
+    the Sharpen dialog, push those settings to many pages.
+
+    Per page — in THIS order (the locked D-3 discipline): an optional
+    ``image_ops.to_grayscale(page, gray_mode)`` FIRST, then
+    ``image_ops.sharpen_page`` (gray → sharpen, every batch page AND the
+    preview agree). ``skip_color`` runs the cheap
+    ``image_ops.is_likely_color(page, color_threshold)`` heuristic PER PAGE
+    inside the loop (color covers/inserts are skipped and named in
+    ``skipped`` — a mis-set threshold is immediately visible in the
+    completion copy).
+
+    ``sharpen_page`` is called WITHOUT its ``stage_cache`` memo (the
+    None default): the dialog's cache is keyed to the ONE preview base
+    image and must never leak into a batch of foreign pages — each batch
+    page rebuilds its own blur/mask stages.
+
+    Body is numpy/Python ONLY — no Qt objects cross the thread boundary
+    (the lazy ``Abort`` import pulls a bare Exception subclass, never a Qt
+    type). Discipline mirrors ``batch_level_pages``: abort checked at the
+    LOOP TOP ONLY (D-09 — a cancel lands strictly between pages),
+    ``(percent, name)`` progress at the loop top (D-10), and per-page
+    failure isolation (D-04 — a bad page lands in ``failed`` with its
+    name + error string, the loop continues).
+
+    ``pages`` are pre-materialized ``(index, name, pixels)`` tuples handed
+    over by the MainWindow dispatch (the GUI thread owns materialization —
+    lazy ``.mas`` state must never resolve on the worker). Inputs are
+    never mutated; every result array is fresh (``sharpen_page``/
+    ``to_grayscale`` both return detached copies — Pitfall 2).
+
+    ``progress_callback`` / ``abort_flag`` are the LAST two kwargs with
+    ``None`` defaults — the Worker auto-injection contract
+    (worker_thread.py:103-140); direct headless calls default them to
+    None. Returns ``{"results": [(idx, ndarray)], "skipped": [names],
+    "failed": [(name, err)], "total": n}``; raises ``Abort`` when the
+    cancel flag is set at a page boundary.
+    """
+    # The lazy Abort import keeps this module import Qt-free (the
+    # _run_batch_task pattern); the class itself is a bare Exception.
+    try:
+        from manga_ai_studio.gui.worker_thread import Abort as _SharpenAbort
+    except ImportError:
+        class _SharpenAbort(Exception):  # type: ignore
+            pass
+
+    results: list[tuple[int, np.ndarray]] = []
+    skipped: list[str] = []
+    failed: list[tuple[str, str]] = []
+    total = len(pages)
+
+    for i, (idx, name, pixels) in enumerate(pages):
+        # D-09 / Pitfall 4: abort at the loop TOP ONLY — a page whose work
+        # started always completes, so no page is ever half-sharpened.
+        if abort_flag is not None and abort_flag.get():
+            raise _SharpenAbort()
+
+        # D-10: per-page progress (percent, page_name) at the loop top.
+        if progress_callback is not None:
+            percent = int(i / total * 100) if total else 0
+            progress_callback.emit((percent, name))
+
+        # D-04: per-page failure is non-fatal — logged, recorded, loop runs on.
+        try:
+            if skip_color and is_likely_color(pixels, color_threshold):
+                skipped.append(name)
+                continue
+            out = pixels
+            if convert_gray:
+                out = to_grayscale(out, gray_mode)
+            out = sharpen_page(out, amount_pct, radius_x10, threshold, edge_choice)
+            results.append((idx, out))
+        except Exception as exc:
+            logger.error(f"Batch sharpening failed for page '{name}': {exc}")
             failed.append((name, str(exc)))
 
     return {
