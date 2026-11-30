@@ -441,11 +441,23 @@ def test_model_source_row_added_keeps_mappings() -> None:
     source.blockSignals(False)
     assert announced == ["changed"], "nothing was announced"
     assert source.data(source.index(1, 0)) == _ALPHA, "Beta's old source row now holds Alpha"
-    assert model.is_installed("Aardvark") is True, "noticed from the live list"
-    # Even BEFORE the next flush a Recent row forwards its own family.
+    # FIRST, before anything else runs: a Recent row forwards its own family.
+    # The cached index is verified where it is used — an open popup paints
+    # before anything else re-checks the list's shape.
     assert model.data(model.index(1, 0)) == _BETA
     assert model.data(model.index(2, 0)) == _GAMMA
+    assert model.is_installed("Aardvark") is True, "noticed from the live list"
     assert model.flush() is True, "the silent change is applied at the next flush"
+    _assert_rows_track_source(model, source)
+
+    # Silent APPEND below every recent: no recent's row moved, but the list
+    # grew — the next flush must still re-lay the rows so the view learns the
+    # new family.
+    source.blockSignals(True)
+    source.appendRow(QStandardItem("Zeta"))
+    source.blockSignals(False)
+    assert announced == ["changed"], "nothing was announced"
+    assert model.flush() is True
     _assert_rows_track_source(model, source)
 
 
