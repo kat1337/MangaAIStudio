@@ -2095,3 +2095,157 @@ def test_recent_font_no_record_edges(qtbot) -> None:
     assert panel.recent_fonts() == [f]
     assert seen == []
     assert panel._font_proxy.rowCount() == family_count + 3
+
+
+# ---- Task 2 — edge pins on the panel side (filter, inert header text,
+# ---- silent seed, loads never commit)
+
+
+def _upk_leaks(panel: InspectorPanel) -> list:
+    """Count ``font_combo.currentTextChanged`` calls directly — a blocked
+    signal never reaches the slot, so any call is a leak."""
+    leaks: list = []
+    panel.font_combo.currentTextChanged.connect(leaks.append)
+    return leaks
+
+
+@pytest.mark.gui
+def test_recent_font_filter_keeps_both_sections_silently(qtbot) -> None:
+    """A-5 / D3: the 'Filter fonts…' box filters the Recent rows exactly like
+    the full-list rows. A filter matching the loaded family F shows F exactly
+    twice (RECENT first, FAMILY second) under header + divider with the
+    index on the RECENT row; a filter matching nothing leaves zero rows, the
+    displayed text unchanged and currentIndex() == -1; clearing restores the
+    row count and re-anchors. ZERO ``currentTextChanged`` during all of it."""
+    from manga_ai_studio.gui.recent_fonts import RowKind
+
+    (f,) = _upk_installed(1)
+    panel = _make_inspector(qtbot)
+    panel.load_box(_pagebox_with_style(font_family=f))
+    full = panel._font_proxy.rowCount()
+    leaks = _upk_leaks(panel)
+
+    # A filter that matches F.
+    panel.font_filter_edit.setText(f)
+    texts = _upk_texts(panel)
+    kinds = _upk_kinds(panel)
+    rows_of_f = [r for r, text in enumerate(texts) if text == f]
+    assert len(rows_of_f) == 2, "F is visible in BOTH sections"
+    assert kinds[0] is RowKind.HEADER
+    assert rows_of_f[0] == 1 and kinds[1] is RowKind.RECENT
+    separator = kinds.index(RowKind.SEPARATOR)
+    assert rows_of_f[1] > separator and kinds[rows_of_f[1]] is RowKind.FAMILY
+    assert panel.font_combo.currentIndex() == panel.font_combo.findText(f) == 1
+    assert panel.font_combo.currentText() == f == panel._loaded_style_font
+
+    # A filter that matches nothing: zero rows, the display unchanged, and
+    # no row left to anchor on.
+    panel.font_filter_edit.setText("zz-no-such-family-261129-upk")
+    assert panel._font_proxy.rowCount() == 0
+    assert panel.font_combo.currentText() == f
+    assert panel.font_combo.currentIndex() == -1
+
+    # Clearing restores the rows and re-anchors on the RECENT row.
+    panel.font_filter_edit.setText("")
+    assert panel._font_proxy.rowCount() == full
+    assert panel.font_combo.currentIndex() == panel.font_combo.findText(f) == 1
+    assert panel.font_combo.currentText() == f
+    assert leaks == []
+
+
+@pytest.mark.gui
+def test_recent_header_text_never_commits(qtbot) -> None:
+    """T-upk-02: the header label is not a family. Typing 'Recent' into the
+    editable combo records no font commit, and the Set-as-Default click emits
+    nothing while that text is shown — the WR-01 ``findText`` gate is
+    unchanged by construction (section rows carry no DisplayRole text)."""
+    from PySide6.QtGui import QFontDatabase
+
+    from manga_ai_studio.gui.recent_fonts import HEADER_TEXT, RowKind
+
+    assert HEADER_TEXT not in QFontDatabase.families(), "no installed family may be named 'Recent'"
+    (f,) = _upk_installed(1)
+    panel = _make_inspector(qtbot)
+    fired: dict = _fresh_fired()
+    panel.connect_commit_handlers(**_style_callbacks(fired))
+    defaults: list = []
+    panel.default_font_requested.connect(defaults.append)
+    panel.load_box(_pagebox_with_style(font_family=f))  # the section is shown
+    assert _upk_kinds(panel)[0] is RowKind.HEADER
+    assert panel.font_combo.findText("Recent") == -1
+    anchored = panel.font_combo.currentIndex()
+    assert anchored == panel.font_combo.findText(f)
+
+    panel.font_combo.setCurrentText("Recent")
+    assert panel.font_combo.currentText() == "Recent"
+    assert fired["font"] == [], "'Recent' must never become a style commit (WR-01)"
+    # P-1 on the real stack: typed text never moves the current index — only
+    # a settle re-anchors. The index still sits on f's RECENT row.
+    assert panel.font_combo.currentIndex() == anchored
+    panel.default_font_button.click()
+    assert defaults == [], "'Recent' must not reach the default-font store (T-07-18)"
+    assert HEADER_TEXT not in panel.recent_fonts()
+
+
+@pytest.mark.gui
+def test_recent_font_seed_is_silent(qtbot) -> None:
+    """The startup seed (MainWindow, once) is SILENT: non-families,
+    duplicates and non-strings are dropped, the section shows, and
+    ``recent_fonts_changed`` fires ZERO times — a seed never writes back
+    what it just read."""
+    from PySide6.QtGui import QFontDatabase
+
+    from manga_ai_studio.gui.recent_fonts import RowKind
+
+    (f,) = _upk_installed(1)
+    family_count = len(QFontDatabase.families())
+    panel = _make_inspector(qtbot)
+    seen = _upk_recent_spy(panel)
+    leaks = _upk_leaks(panel)
+
+    assert panel.set_recent_fonts(["MAS Not Installed", f, f, 7, None]) == [f]
+    assert panel.recent_fonts() == [f]
+    assert panel._font_proxy.rowCount() == family_count + 3, "the section shows"
+    assert _upk_kinds(panel)[:3] == [RowKind.HEADER, RowKind.RECENT, RowKind.SEPARATOR]
+    assert _upk_texts(panel)[1] == f
+    assert seen == []
+    assert leaks == []
+
+
+@pytest.mark.gui
+def test_recent_font_loads_never_commit(qtbot) -> None:
+    """T-upk-03 from the panel side: with commit callbacks wired, a long
+    sequence of loads — single, multi-selection common and Mixed, a load
+    that clears a typed filter, an uninstalled family, and clears — records
+    NO font commit and fires ZERO ``currentTextChanged``."""
+    f1, f2 = _upk_installed(2)
+    panel = _make_inspector(qtbot)
+    fired: dict = _fresh_fired()
+    panel.connect_commit_handlers(**_style_callbacks(fired))
+    leaks = _upk_leaks(panel)
+
+    for family in (f1, f2, f1):
+        panel.load_box(_pagebox_with_style(font_family=family))
+    panel.load_multi_selection([
+        _pagebox_with_style(font_family=f1),
+        _pagebox_with_style(font_family=f1),
+    ])
+    panel.load_multi_selection([
+        _pagebox_with_style(font_family=f1),
+        _pagebox_with_style(font_family=f2),
+    ])  # Mixed
+    panel.font_filter_edit.setText(f1[:2])  # a typed filter ...
+    panel.load_box(_pagebox_with_style())  # ... that the load clears
+    assert panel.font_filter_edit.text() == ""
+    panel.load_box(_pagebox_with_style(font_family="MAS Not Installed"))
+    panel.clear()
+    panel.load_multi_selection([
+        _pagebox_with_style(font_family=f2),
+        _pagebox_with_style(font_family=f2),
+    ])
+    panel.clear()
+    QApplication.processEvents()
+
+    assert fired["font"] == [], "a load is never a commit"
+    assert leaks == []
+    assert {f1, f2} <= set(panel.recent_fonts()), "the loads still recorded their families"
