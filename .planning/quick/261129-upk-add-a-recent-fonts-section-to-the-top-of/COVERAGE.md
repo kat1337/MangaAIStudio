@@ -1,0 +1,3 @@
+No external API integration: this quick task is a code-internal PySide6 GUI change — a Recent Fonts section in the Inspector's `QFontComboBox` (a new list/proxy/delegate stack in `manga_ai_studio/gui/recent_fonts.py`, the Inspector settle protocol, and one local QSettings string-list key written through MainWindow's existing `_settings()` accessor). No network, no SDK, no third-party service, no package installs.
+
+The api-coverage detector's single hit is the phrase "Task 3 wires MainWindow to Task 1's public API" in PLAN.md, where "public API" denotes `InspectorPanel.set_recent_fonts()` / `recent_fonts_changed` — the panel's own Python-level interface, not an external capability surface.
