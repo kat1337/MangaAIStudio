@@ -704,22 +704,35 @@ def test_delegate_forwards_and_paints_sections(qapp) -> None:
         p.end()
         return img
 
-    def colors(img: QImage) -> set:
-        return {img.pixelColor(x, y) for x in range(img.width()) for y in range(img.height())}
+    def colors(img: QImage) -> dict:
+        """Every painted color, keyed by its #rrggbb name (QColor is
+        unhashable; the images are opaque RGB)."""
+        found = {}
+        for x in range(img.width()):
+            for y in range(img.height()):
+                c = img.pixelColor(x, y)
+                found[c.name()] = c
+        return found
 
     header = painted(0, 40)
     header_colors = colors(header)
-    assert theme.TEXT_MUTED in header_colors, "the label is painted in exactly theme.TEXT_MUTED"
-    others = header_colors - {background, theme.TEXT_MUTED}
+    assert theme.TEXT_MUTED.name() in header_colors, "the label is painted in exactly theme.TEXT_MUTED"
+    others = [
+        c for name, c in header_colors.items()
+        if name not in (background.name(), theme.TEXT_MUTED.name())
+    ]
     assert others and all(_is_blend_of(c, background, theme.TEXT_MUTED) for c in others), (
         f"only antialiased blends of the background and TEXT_MUTED, got {sorted(c.name() for c in others)}"
     )
 
     divider = painted(2, 9)
     divider_colors = colors(divider)
-    assert theme.DIVIDER in divider_colors, "the line is painted in exactly theme.DIVIDER"
-    assert divider_colors <= {background, theme.DIVIDER}
-    ink_rows = {y for x in range(80) for y in range(9) if divider.pixelColor(x, y) == theme.DIVIDER}
+    assert theme.DIVIDER.name() in divider_colors, "the line is painted in exactly theme.DIVIDER"
+    assert set(divider_colors) <= {background.name(), theme.DIVIDER.name()}
+    ink_rows = {
+        y for x in range(80) for y in range(9)
+        if divider.pixelColor(x, y).name() == theme.DIVIDER.name()
+    }
     assert ink_rows == {4}, "one 1px line, centered in the 9px row"
 
 

@@ -92,9 +92,10 @@ RECENT_FONTS_KEY = "recentFonts"
 # as AccessibleTextRole — never as DisplayRole (see the module docstring).
 HEADER_TEXT = "Recent"
 # The header label's font: the Inspector's own section-header chrome (12px
-# semibold muted — QLabel#styleHeaderLabel).
+# semibold muted — QLabel#styleHeaderLabel). The weight is the enum member,
+# not the bare 600: QFont.setWeight(int) raises TypeError on PySide6 6.10.
 HEADER_PIXEL_SIZE = 12
-HEADER_WEIGHT = 600
+HEADER_WEIGHT = QFont.Weight.DemiBold
 # Space above and below the header label.
 HEADER_PADDING = 4
 # The divider row's height; the line itself is 1px, centered.
