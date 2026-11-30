@@ -76,7 +76,7 @@ import base64
 from pathlib import Path
 
 from loguru import logger
-from PySide6.QtCore import QRectF, Qt, QTimer, QRegularExpression, QSortFilterProxyModel, Signal
+from PySide6.QtCore import QRectF, Qt, QTimer, QRegularExpression, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -94,7 +94,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
-    QFontComboBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -112,6 +111,12 @@ from manga_ai_studio.core.box_model import DETECTED, USER
 from manga_ai_studio.core.text_style import EFFECT_GEOM_MAX
 from manga_ai_studio.core.text_style import FILL_TILE_MAX_BYTES
 from manga_ai_studio.core.text_style import TextStyle
+from manga_ai_studio.gui.recent_fonts import (  # quick-261129-upk
+    RecentFontComboBox,
+    RecentFontsDelegate,
+    RecentFontsFilterProxy,
+    RecentFontsModel,
+)
 from manga_ai_studio.gui.text_renderer import _gradient_start_end
 
 # Dark QSS for the Inspector panel (UI-SPEC §Color tokens — copied from the
@@ -469,6 +474,10 @@ class InspectorPanel(QWidget):
     # G-07-3 (plan 07-11): the Set-as-Default affordance's family emission —
     # MainWindow persists it under QSettings 'defaultFontFamily'.
     default_font_requested = Signal(str)
+    # quick-261129-upk: the Recent Fonts list (MRU order) after every REAL
+    # change — MainWindow persists it under QSettings 'recentFonts'. It is the
+    # font list model's own signal, forwarded (the panel holds no store ref).
+    recent_fonts_changed = Signal(list)
     # quick-260917-x3j: the "Save as Stamp…" affordance — MainWindow captures
     # the selected box (focus text + verbatim TextStyle.to_dict()) into the
     # stamp store. The panel stays a pure follower: no canvas/store refs.
@@ -599,21 +608,32 @@ class InspectorPanel(QWidget):
         self.style_divider.setFixedHeight(1)
         root.addWidget(self.style_divider)
 
-        # Font — QFontComboBox (Don't-Hand-Roll: system fonts + native preview,
-        # RESEARCH §Don't Hand-Roll). Default "Liberation Sans" = TextStyle().
+        # Font — a RecentFontComboBox (a QFontComboBox — Don't-Hand-Roll:
+        # system fonts + native preview, RESEARCH §Don't Hand-Roll). Default
+        # "Liberation Sans" = TextStyle().
         # G-07-3: the compact Set-as-Default QToolButton rides the same row —
         # it emits the CURRENT combo family so MainWindow can persist the
         # app-level default font (the user's 'select a default font' action).
         # G-07-2: the 'Filter fonts…' line-edit directly above the row
         # contains-filters the family list (the QFontComboBox's built-in
         # incremental search only matches from the START of a family name —
-        # 'Wild Words' cannot find 'CC Wild Words'). The QSortFilterProxyModel
-        # filters a VIEW of the combo's own model; the source family list
-        # stays intact (QFontDatabase remains the single source). The combo's
-        # internal model is reparented to the proxy FIRST — QComboBox.setModel
-        # deletes the model it previously owned, and that delete would
-        # otherwise destroy the proxy's source (an empty dropdown).
-        self.font_combo = QFontComboBox()
+        # 'Wild Words' cannot find 'CC Wild Words').
+        # quick-261129-upk: the model stack under the combo, bottom to top —
+        # the combo's own font model (the source) -> RecentFontsModel (a
+        # Recent section of MRU families above the full list; every family
+        # row forwards to its own source row, so the current family is in
+        # BOTH sections) -> RecentFontsFilterProxy (the G-07-2 contains
+        # filter, symmetric over both sections) -> the combo. The source
+        # family list is only ever READ (QFontDatabase remains the single
+        # source). The source model is reparented to the list model FIRST —
+        # QComboBox.setModel deletes the model it previously owned, and that
+        # delete would otherwise destroy the stack's foundation (an empty
+        # dropdown). The original Qt font delegate is CAPTURED before
+        # setItemDelegate and composed, never replaced: it paints every
+        # family in its own font (the per-family preview). The settle
+        # protocol (_settle_recent_fonts) is the ONLY place where rows, the
+        # filter, the display and the anchor change.
+        self.font_combo = RecentFontComboBox()
         self.font_combo.setToolTip("Font family for the selected box(es).")
         self.font_filter_edit = QLineEdit()
         self.font_filter_edit.setPlaceholderText("Filter fonts\u2026")
@@ -622,15 +642,27 @@ class InspectorPanel(QWidget):
             "Type any part of a font name to filter the family list "
             "(case-insensitive)."
         )
-        self._font_proxy = QSortFilterProxyModel(self)
-        _font_source = self.font_combo.model()
-        _font_source.setParent(self._font_proxy)
-        self._font_proxy.setSourceModel(_font_source)
+        self._font_source = self.font_combo.model()
+        self._font_list_model = RecentFontsModel(self._font_source, parent=self)
+        self._font_source.setParent(self._font_list_model)
+        self._font_proxy = RecentFontsFilterProxy(self)
+        self._font_proxy.setSourceModel(self._font_list_model)
         self._font_proxy.setFilterKeyColumn(0)
         self._font_proxy.setFilterCaseSensitivity(
             Qt.CaseSensitivity.CaseInsensitive
         )
         self.font_combo.setModel(self._font_proxy)
+        self._font_delegate = RecentFontsDelegate(
+            self.font_combo.itemDelegate(), parent=self.font_combo
+        )
+        self.font_combo.setItemDelegate(self._font_delegate)
+        # The popup always opens on the Recent entry of the current family:
+        # settle BEFORE Qt positions and scrolls the popup. A font-list
+        # change re-settles through the same door.
+        self.font_combo.about_to_show_popup.connect(self._settle_recent_fonts)
+        self._font_list_model.font_list_changed.connect(self._settle_recent_fonts)
+        # The recents leave the panel as a pure emission (no store ref here).
+        self._font_list_model.recents_changed.connect(self.recent_fonts_changed)
         self.font_filter_edit.textChanged.connect(self._on_font_filter_changed)
         form.addRow(self.font_filter_edit)  # directly above the Font row
         self.default_font_button = QToolButton()
@@ -1057,15 +1089,19 @@ class InspectorPanel(QWidget):
         self._effect_mixed = {k: False for k in self._effect_checks}
 
         # Font — all-equal -> the family; differing -> the "Mixed" entry.
+        # quick-261129-upk: one common family is recorded and settled exactly
+        # like a single-box load; "Mixed" is display-only — the settle
+        # restores the sentinel and the anchor resolves to -1 (it is not a
+        # family, so it never becomes recent).
         fonts = {s.font_family for s in styles}
-        was = self.font_combo.blockSignals(True)
         if len(fonts) == 1:
-            self.font_combo.setCurrentText(next(iter(fonts)))
+            family = next(iter(fonts))
+            self._remember_recent_font(family)
+            self._settle_recent_fonts(family)
             self._loaded_style_font = self.font_combo.currentText()
         else:
-            self.font_combo.setCurrentText("Mixed")
+            self._settle_recent_fonts("Mixed")
             self._loaded_style_font = "Mixed"
-        self.font_combo.blockSignals(was)
 
         # Style (bold/italic) — common-value rule on the display names.
         self._loaded_style_bold = False
@@ -1278,7 +1314,11 @@ class InspectorPanel(QWidget):
 
     # ----------------------------------------------- style-section population
     def _load_style_section(
-        self, style: TextStyle, rendered_size_px: float | None = None
+        self,
+        style: TextStyle,
+        rendered_size_px: float | None = None,
+        *,
+        remember_font: bool = True,
     ) -> None:
         """Populate the Style section from ONE box's flat TextStyle (D-06).
 
@@ -1286,14 +1326,21 @@ class InspectorPanel(QWidget):
         box's real values — uniform, never Mixed. The Auto-fit checkbox
         couples the size spin (checked -> 0/disabled; unchecked -> the
         rendered-size hint as the manual start, D-15).
+
+        quick-261129-upk: ``remember_font`` is False only for the empty-state
+        reset (``clear``) — it displays the default family but shows no box,
+        so that family must not become recent.
         """
         self._loaded_rendered_size = rendered_size_px
         self._style_size_mixed = False
         self._effect_mixed = {k: False for k in self._effect_checks}
 
-        was = self.font_combo.blockSignals(True)
-        self.font_combo.setCurrentText(style.font_family)
-        self.font_combo.blockSignals(was)
+        # quick-261129-upk: record the box's family (recents DATA only), then
+        # settle rows, display and the Recent-row anchor in ONE blocked
+        # window (_settle_recent_fonts) — a load never emits a font commit.
+        if remember_font:
+            self._remember_recent_font(style.font_family)
+        self._settle_recent_fonts(style.font_family)
         self._loaded_style_font = self.font_combo.currentText()
 
         self._loaded_style_bold = bool(style.bold)
@@ -1742,7 +1789,9 @@ class InspectorPanel(QWidget):
         self.font_filter_edit.clear()
         self.empty_label.setVisible(True)
         self.multi_hint_label.setVisible(False)
-        self._load_style_section(TextStyle())
+        # quick-261129-upk: the empty state records nothing — it shows the
+        # default family, but no box carries it.
+        self._load_style_section(TextStyle(), remember_font=False)
         self._loaded_vertical = False
         self._set_fields_enabled(False)
         # WR-01: reset the loaded-value memory so a late focus-out commit after
@@ -2015,7 +2064,82 @@ class InspectorPanel(QWidget):
         if self.font_combo.findText(family) == -1:
             return  # free-typed text is not a real family (T-07-18 / WR-01)
         if family != self._loaded_style_font:
+            # quick-261129-upk: record BEFORE the commit callback. MainWindow's
+            # commit re-loads the panel synchronously, and that nested load
+            # must find the family already recent — so exactly ONE
+            # recent_fonts_changed fires per real change.
+            self._remember_recent_font(family)
             on_style_font(family)
+
+    # ---- quick-261129-upk — the Recent Fonts settle protocol: the ONLY
+    # ---- place where rows, the filter, the display and the anchor change.
+    # ---- Every change happens inside ONE blocked window, so loads, recents
+    # ---- churn, filter keystrokes and popup open can never leak a
+    # ---- ``currentTextChanged`` — which is a live font commit here (T-upk-03).
+    def _show_font_family(self, text: str) -> None:
+        """Display ``text`` and anchor the combo on its RECENT row.
+
+        Callers hold a blocked-signals window. ``findText`` returns the FIRST
+        match, which is the Recent row (section rows carry no text; the
+        full-list row comes after the divider). -1 for free text, the Mixed
+        sentinel, or a family the filter hides. ``setCurrentText`` alone is
+        not enough: on this editable combo it moves the line-edit text and
+        NEVER the current index.
+        """
+        row = self.font_combo.findText(text) if text else -1
+        if row != self.font_combo.currentIndex():
+            self.font_combo.setCurrentIndex(row)
+        if self.font_combo.currentText() != text:
+            self.font_combo.setCurrentText(text)
+
+    def _settle_recent_fonts(
+        self,
+        text: str | None = None,
+        filter_regexp: QRegularExpression | None = None,
+    ) -> None:
+        """Apply the pending recents DATA to the rows and re-anchor.
+
+        ``text=None`` keeps whatever is displayed now. The displayed text is
+        captured BEFORE the flush because the flush resets the model, and an
+        unblocked reset makes Qt emit ``currentTextChanged``. Order: block ->
+        optional filter change -> flush -> display + anchor -> unblock
+        (try/finally).
+        """
+        if text is None:
+            text = self.font_combo.currentText()
+        was = self.font_combo.blockSignals(True)
+        try:
+            if filter_regexp is not None:
+                self._font_proxy.setFilterRegularExpression(filter_regexp)
+            self._font_list_model.flush()
+            self._show_font_family(text)
+        finally:
+            self.font_combo.blockSignals(was)
+
+    def _remember_recent_font(self, family) -> None:
+        """Record a shown box's family in the recents DATA (MRU-first).
+
+        Silent for no family and for the 'Mixed' sentinel (Pitfall 7 — it
+        never leaves the widget layer, so it never becomes recent); the model
+        itself rejects uninstalled families.
+        """
+        if not family or family == "Mixed":
+            return
+        self._font_list_model.remember(family)
+
+    def recent_fonts(self) -> list:
+        """The recent font families, most recently used first."""
+        return self._font_list_model.recent_families()
+
+    def set_recent_fonts(self, families) -> list:
+        """Seed the Recent section (silent) — MainWindow's startup call.
+
+        The model drops uninstalled entries, so nothing that cannot be in the
+        full list ever reaches a row. Returns the normalized list.
+        """
+        self._font_list_model.set_recent_families(families)
+        self._settle_recent_fonts()
+        return self.recent_fonts()
 
     def _on_font_filter_changed(self, text: str) -> None:
         """G-07-2: the live contains-match filter on the font dropdown.
@@ -2026,25 +2150,24 @@ class InspectorPanel(QWidget):
         combo's own model; the source family list is never mutated
         (Don't-Hand-Roll — QFontDatabase stays the single source).
 
-        The combo's signals are blocked around the update: the proxy's row
-        churn would otherwise move the combo's current index (rows above the
-        selection disappear) and re-emit ``currentTextChanged`` with a
+        quick-261129-upk: the filter is symmetric — a family is visible in
+        the Recent section and in the full list together or in neither, and
+        the header + divider stay while at least one recent family matches.
+        The whole update runs through ``_settle_recent_fonts``: the proxy's
+        row churn would otherwise move the combo's current index (rows above
+        the selection disappear) and re-emit ``currentTextChanged`` with a
         DIFFERENT family — a spurious font commit on every keystroke. The
         loaded family (or the 'Mixed' sentinel) is then restored to the
         display so the selection never drifts while the user browses the
         filtered list; the real commit still fires when the user PICKS a row.
         """
-        self._font_proxy.setFilterRegularExpression(
-            QRegularExpression(
-                QRegularExpression.escape(text),
-                QRegularExpression.PatternOption.CaseInsensitiveOption,
-            )
+        regexp = QRegularExpression(
+            QRegularExpression.escape(text),
+            QRegularExpression.PatternOption.CaseInsensitiveOption,
         )
-        family = self._loaded_style_font
-        if family:
-            was = self.font_combo.blockSignals(True)
-            self.font_combo.setCurrentText(family)
-            self.font_combo.blockSignals(was)
+        self._settle_recent_fonts(
+            self._loaded_style_font or None, filter_regexp=regexp
+        )
 
     def _on_default_font_clicked(self) -> None:
         """G-07-3: emit ``default_font_requested`` with the CURRENT combo family.

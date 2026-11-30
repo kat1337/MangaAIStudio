@@ -1913,3 +1913,185 @@ def test_legacy_solid_style_round_trips_inspector_display(qtbot) -> None:
     assert panel._loaded_style_pattern_scale == 1.0
     assert panel._loaded_style_pattern_tile is None
     assert panel.color_swatch.preview_mode == "solid"
+
+
+# ===========================================================================
+# quick-261129-upk — Recent Fonts
+# ===========================================================================
+# Every new test of this quick task lives in this appended section; no
+# pre-existing test function above is edited. Families are picked at runtime
+# from the real font database — none is hard-coded.
+
+
+def _upk_installed(count: int) -> list[str]:
+    """``count`` installed family names from the REAL font database."""
+    from PySide6.QtGui import QFontDatabase
+
+    families = QFontDatabase.families()
+    assert len(families) >= count, "the real font database must be populated"
+    return list(families[:count])
+
+
+def _upk_texts(panel: InspectorPanel) -> list:
+    """Every proxy row's text as the popup shows it (None for section rows)."""
+    proxy = panel._font_proxy
+    return [proxy.data(proxy.index(r, 0)) for r in range(proxy.rowCount())]
+
+
+def _upk_kinds(panel: InspectorPanel) -> list:
+    """Every proxy row's RowKind as the popup shows it."""
+    from manga_ai_studio.gui.recent_fonts import KIND_ROLE
+
+    proxy = panel._font_proxy
+    return [proxy.data(proxy.index(r, 0), KIND_ROLE) for r in range(proxy.rowCount())]
+
+
+def _upk_recent_spy(panel: InspectorPanel) -> list:
+    """Collect every ``recent_fonts_changed`` payload (what MainWindow persists)."""
+    seen: list = []
+    panel.recent_fonts_changed.connect(seen.append)
+    return seen
+
+
+@pytest.mark.gui
+def test_recent_section_on_load_and_absent_on_fresh_panel(qtbot) -> None:
+    """UPK-01 / UPK-02 / UPK-03 on load: a fresh panel shows NO section rows
+    (rowCount == the family count). Loading a box whose family F is installed
+    puts F at the top under the Recent header, keeps F in the full list (so F
+    is present in BOTH sections), and leaves ``font_combo.currentIndex()``
+    on F's RECENT row."""
+    from PySide6.QtGui import QFontDatabase
+
+    from manga_ai_studio.gui.recent_fonts import KIND_ROLE, RowKind
+
+    (f,) = _upk_installed(1)
+    family_count = len(QFontDatabase.families())
+    panel = _make_inspector(qtbot)
+
+    # A fresh panel: empty recents, no header / divider rows at all.
+    assert panel.recent_fonts() == []
+    assert panel._font_proxy.rowCount() == family_count
+    assert set(_upk_kinds(panel)) == {RowKind.FAMILY}
+
+    panel.load_box(_pagebox_with_style(font_family=f))
+    assert panel.recent_fonts() == [f]
+    assert panel._font_proxy.rowCount() == family_count + 3
+    assert _upk_kinds(panel)[:3] == [RowKind.HEADER, RowKind.RECENT, RowKind.SEPARATOR]
+    assert _upk_kinds(panel)[3:] == [RowKind.FAMILY] * family_count
+    texts = _upk_texts(panel)
+    assert texts[1] == f, "the current family leads the Recent section"
+    assert texts.count(f) == 2, "present in BOTH sections (UPK-02)"
+
+    row = panel.font_combo.currentIndex()
+    assert row == panel.font_combo.findText(f) == 1, "the anchor is the RECENT row"
+    assert panel._font_proxy.data(panel._font_proxy.index(row, 0), KIND_ROLE) is RowKind.RECENT
+    assert panel.font_combo.currentText() == f == panel._loaded_style_font
+
+
+@pytest.mark.gui
+def test_recent_mru_on_load_and_multi_selection(qtbot) -> None:
+    """A-4 / A-6: every load records its family MRU-first; a multi-selection
+    with ONE common family records it; the Mixed display records NOTHING."""
+    panel = _make_inspector(qtbot)
+    f1, f2, f3 = _upk_installed(3)
+    seen = _upk_recent_spy(panel)
+
+    for family in (f1, f2, f1):
+        panel.load_box(_pagebox_with_style(font_family=family))
+    assert panel.recent_fonts() == [f1, f2], "MRU: the last-loaded family first"
+    assert seen == [[f1], [f2, f1], [f1, f2]], "one recent_fonts_changed per real change"
+    assert _upk_texts(panel)[1:3] == [f1, f2], "Recent rows follow MRU order"
+    assert panel.font_combo.currentIndex() == panel.font_combo.findText(f1) == 1
+
+    # One common family across a multi-selection -> recorded like a load.
+    seen.clear()
+    panel.load_multi_selection([
+        _pagebox_with_style(font_family=f3),
+        _pagebox_with_style(font_family=f3),
+    ])
+    assert panel.recent_fonts() == [f3, f1, f2]
+    assert seen == [[f3, f1, f2]]
+    assert panel.font_combo.currentText() == f3
+    assert panel.font_combo.currentIndex() == panel.font_combo.findText(f3)
+
+    # Differing families -> the Mixed sentinel: display only, records
+    # nothing, and not a family (the anchor resolves to -1).
+    seen.clear()
+    panel.load_multi_selection([
+        _pagebox_with_style(font_family=f1),
+        _pagebox_with_style(font_family=f2),
+    ])
+    assert panel.font_combo.currentText() == "Mixed"
+    assert panel._loaded_style_font == "Mixed"
+    assert panel.recent_fonts() == [f3, f1, f2]
+    assert seen == []
+    assert panel.font_combo.currentIndex() == -1
+
+
+@pytest.mark.gui
+def test_recent_font_commit_records_once_before_callback(qtbot) -> None:
+    """D5: the commit path records the family BEFORE the commit callback —
+    MainWindow's commit re-loads the panel synchronously, and the nested load
+    must find the family already recent (exactly one ``recent_fonts_changed``
+    per real change). Re-committing the unchanged family fires nothing."""
+    f1, f2 = _upk_installed(2)
+    panel = _make_inspector(qtbot)
+    fired: dict = _fresh_fired()
+    recents_at_callback: list = []
+
+    def on_font(family: str) -> None:
+        recents_at_callback.append(list(panel.recent_fonts()))
+        fired["font"].append(family)
+
+    panel.connect_commit_handlers(**{**_style_callbacks(fired), "on_style_font": on_font})
+    seen = _upk_recent_spy(panel)
+    panel.load_box(_pagebox_with_style(font_family=f1))
+    assert seen == [[f1]]
+    seen.clear()
+
+    panel.font_combo.setCurrentText(f2)
+    assert fired["font"] == [f2]
+    assert seen == [[f2, f1]], "exactly one recent_fonts_changed per real change"
+    assert recents_at_callback == [[f2, f1]], (
+        "the family is already recent when the commit callback runs"
+    )
+    assert panel.recent_fonts() == [f2, f1]
+
+    # Re-committing the unchanged family fires nothing (same text -> no
+    # currentTextChanged at all).
+    seen.clear()
+    panel.font_combo.setCurrentText(f2)
+    assert fired["font"] == [f2]
+    assert seen == []
+
+
+@pytest.mark.gui
+def test_recent_font_no_record_edges(qtbot) -> None:
+    """A-4 / A-7: ``clear()`` shows no box, so it records nothing (the
+    default family it displays never becomes recent); a box whose family is
+    NOT installed keeps today's display — the name as free text — and records
+    nothing (it can never be in the full list, let alone in both sections)."""
+    from PySide6.QtGui import QFontDatabase
+
+    (f,) = _upk_installed(1)
+    family_count = len(QFontDatabase.families())
+    panel = _make_inspector(qtbot)
+    seen = _upk_recent_spy(panel)
+
+    panel.clear()
+    assert panel.recent_fonts() == []
+    assert panel._font_proxy.rowCount() == family_count
+
+    panel.load_box(_pagebox_with_style(font_family="MAS Not Installed"))
+    assert panel.recent_fonts() == []
+    assert panel.font_combo.currentText() == "MAS Not Installed"
+    assert panel.font_combo.currentIndex() == -1
+    assert seen == []
+
+    # clear() after a load keeps the recents it had — it adds nothing.
+    panel.load_box(_pagebox_with_style(font_family=f))
+    seen.clear()
+    panel.clear()
+    assert panel.recent_fonts() == [f]
+    assert seen == []
+    assert panel._font_proxy.rowCount() == family_count + 3
