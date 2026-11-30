@@ -2249,3 +2249,101 @@ def test_recent_font_loads_never_commit(qtbot) -> None:
     assert fired["font"] == [], "a load is never a commit"
     assert leaks == []
     assert {f1, f2} <= set(panel.recent_fonts()), "the loads still recorded their families"
+
+
+# ---- Task 3 — cross-session persistence through MainWindow's QSettings store
+
+
+def _upk_ini_safe_installed(count: int) -> list[str]:
+    """Installed families whose names carry no INI list separator."""
+    return [
+        f for f in _upk_installed(64) if not set(f) & set(",@;\\=")
+    ][:count]
+
+
+@pytest.mark.gui
+def test_recent_fonts_persist_across_sessions(qtbot, tmp_path, monkeypatch) -> None:
+    """A-1 / D6: recents survive a restart through QSettings 'recentFonts' in
+    MainWindow's single ``_settings()`` store. MainWindow seeds the Inspector
+    at startup — uninstalled entries are dropped — and writes on every real
+    change; a load that changes nothing writes the same list.
+
+    ``MainWindow._settings`` is patched at CLASS level BEFORE the window is
+    built (the tests/test_gui_detection_settings.py precedent): the seed is
+    read inside ``MainWindow.__init__``, so an instance-level patch lands too
+    late. Every window here talks only to a throwaway INI."""
+    from PySide6.QtCore import QSettings
+    from PySide6.QtGui import QFontDatabase
+
+    from manga_ai_studio.gui.main_window import MainWindow
+    from manga_ai_studio.gui.recent_fonts import RECENT_FONTS_KEY, RowKind
+
+    ini_format = QSettings.Format.IniFormat
+    installed, other = _upk_ini_safe_installed(2)
+    family_count = len(QFontDatabase.families())
+
+    def read_back(ini) -> object:
+        settings = QSettings(str(ini), ini_format)
+        settings.sync()
+        return settings.value(RECENT_FONTS_KEY, [])
+
+    # QSettings writes a one-element list as ONE bare value ...
+    probe = tmp_path / "probe.ini"
+    writer = QSettings(str(probe), ini_format)
+    writer.setValue(RECENT_FONTS_KEY, [installed])
+    writer.sync()
+    del writer
+    lines = probe.read_text(encoding="utf-8").splitlines()
+    assert [l for l in lines if l.startswith("recentFonts=")] == [f"recentFonts={installed}"]
+    # ... which the NEXT process reads cold as a plain string. This INI has
+    # never been opened in this process, so the read below is a cold one.
+    cold = tmp_path / "cold.ini"
+    cold.write_text(f"[General]\nrecentFonts={installed}\n", encoding="utf-8")
+
+    current = {"ini": cold}
+    monkeypatch.setattr(
+        MainWindow,
+        "_settings",
+        lambda self: QSettings(str(current["ini"]), ini_format),
+    )
+
+    # 1) Single-entry round trip: one family — never its characters.
+    window = _window_with_page(qtbot, tmp_path)
+    assert window.inspector_panel.recent_fonts() == [installed]
+    assert _upk_kinds(window.inspector_panel)[:3] == [
+        RowKind.HEADER, RowKind.RECENT, RowKind.SEPARATOR,
+    ]
+
+    # 2) Startup seed: an uninstalled entry is dropped and the section shows.
+    seeded = tmp_path / "seeded.ini"
+    pre = QSettings(str(seeded), ini_format)
+    pre.setValue(RECENT_FONTS_KEY, [installed, "MAS Not Installed"])
+    pre.sync()
+    del pre
+    window.close()
+    current["ini"] = seeded
+    window = _window_with_page(qtbot, tmp_path)
+    panel = window.inspector_panel
+    assert panel.recent_fonts() == [installed]
+    assert panel._font_proxy.rowCount() == family_count + 3, "the section shows"
+    assert _upk_kinds(panel)[1] is RowKind.RECENT
+    # The seed is silent: the stale entry is rewritten only on a real change.
+    assert read_back(seeded) == [installed, "MAS Not Installed"]
+
+    # 3) Write on change: loading a box with ANOTHER installed family.
+    items = _seed_boxes_window(window, [Box(10, 20, 60, 60)])
+    items[0].pagebox.style = TextStyle(font_family=other)
+    items[0].setSelected(True)
+    QApplication.processEvents()
+    assert panel.font_combo.currentText() == other
+    assert panel.recent_fonts() == [other, installed]
+    assert read_back(seeded) == [other, installed], "written on the real change"
+
+    # A load that changes nothing writes the same list.
+    items[0].setSelected(False)
+    QApplication.processEvents()
+    items[0].setSelected(True)
+    QApplication.processEvents()
+    assert panel.recent_fonts() == [other, installed]
+    assert read_back(seeded) == [other, installed]
+    window.close()
