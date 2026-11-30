@@ -113,6 +113,7 @@ from manga_ai_studio.gui.ocr_grab import (
     qimage_to_rgb_array,
 )
 from manga_ai_studio.gui.page_select_dialog import PageSelectionDialog
+from manga_ai_studio.gui.recent_fonts import RECENT_FONTS_KEY  # quick-261129-upk
 from manga_ai_studio.gui.side_panel import (  # noqa: F401
     CollapsibleSection,
     EditSection,
@@ -3397,6 +3398,34 @@ class MainWindow(QMainWindow):
         self.recent_menu.addSeparator()
         self.recent_menu.addAction(self.action_clear_recent)
 
+    def _recent_fonts(self) -> list[str]:
+        """QSettings-persisted recent font families (key ``recentFonts``).
+
+        quick-261129-upk — the READER end of the Inspector's Recent Fonts
+        chain. Mirrors :meth:`_recent_files` / :meth:`_recent_projects` (the
+        recentFiles convention): the store holds a string list, and a
+        one-element list is written as a bare string that the NEXT session
+        reads back as a plain ``str`` — so a bare string is unwrapped to one
+        entry instead of being iterated into characters. Only non-empty
+        ``str`` values survive (T-upk-01 — garbage never reaches a row); the
+        Inspector's model then keeps installed families only and caps at 8.
+        """
+        raw = self._settings().value(RECENT_FONTS_KEY, []) or []
+        if isinstance(raw, str):
+            raw = [raw]
+        return [entry for entry in raw if isinstance(entry, str) and entry]
+
+    def _on_inspector_recent_fonts_changed(self, families) -> None:
+        """Persist the Inspector's recent font families (MRU order).
+
+        quick-261129-upk — the WRITER end of the chain. It fires only on a
+        REAL change (the Inspector's model emits nothing for a no-op), so a
+        load that changes nothing writes nothing. The panel stays a pure
+        emitter with no store reference — the ``default_font_requested`` →
+        :meth:`_on_inspector_default_font_requested` chain is the precedent.
+        """
+        self._settings().setValue(RECENT_FONTS_KEY, [str(f) for f in families])
+
     def _make_recent_opener(self, path: Path):
         def _open(_checked: bool = False) -> None:
             self._open_single_image(path)
@@ -5148,6 +5177,14 @@ class MainWindow(QMainWindow):
         self.inspector_panel.default_font_requested.connect(
             self._on_inspector_default_font_requested
         )
+        # quick-261129-upk: the Recent Fonts chain. The writer connects
+        # FIRST, then the startup seed runs — the seed is silent (it never
+        # emits), so nothing is written back until a real change. Families
+        # that are no longer installed are dropped by the Inspector's model.
+        self.inspector_panel.recent_fonts_changed.connect(
+            self._on_inspector_recent_fonts_changed
+        )
+        self.inspector_panel.set_recent_fonts(self._recent_fonts())
 
         # Edit-menu actions -> the two unified handlers.
         self.action_undo.triggered.connect(self.on_undo)
