@@ -1,13 +1,12 @@
 ---
-gsd_state_version: "1.0"
+gsd_state_version: 1.0
 milestone: v1.2
+milestone_name: Masker & Selective Inpaint + UI Rework
 status: Awaiting next milestone
 stopped_at: Completed quick task 260917-x3j — reusable SFX/text stamp library (global + per-project, drag-onto-page)
-last_updated: "2026-12-01T02:55:04.051Z"
-last_activity: 2026-11-06
-last_activity_desc: "Completed quick task 260917-x3j — reusable stamp library: two collapsed-by-default CollapsibleSections (Global ~/.manga_ai_studio/stamps.json; Project sibling stamps.json with immediate/deferred atomic writes + reload-or-clear at all 4 session-swap seams), clipboard-style save of the selected box (focus text + verbatim TextStyle.to_dict), WYSIWYG thumbnails through layout()+paint() with WCAG <2.0 background flip + 32-entry LRU, MIME-gated canvas drop (application/x-mas-stamp) creating ONE undoable pre-styled USER box via create_stamp_box (the _paste_boxes clone); suite 1546 = 1492 + 54 new (2 known clipboard flakes green in isolation); Needs Review (drag spot-check + thumbnail visuals)"
-state_head: 5f0f66cc727c48ed5b791353a64424ca97a7c088
-milestone_name: Masker & Selective Inpaint + UI Rework
+last_updated: "2026-12-01T04:42:35.294Z"
+last_activity: 2026-11-29
+last_activity_desc: "Completed quick task 261129-upk: Recent Fonts section at the top of the Inspector font selector (Recent header + MRU families + divider, current family in both sections, selection on the Recent row, QSettings recentFonts persistence); suite 1749 = 1725 + 24 exact, full run 1739 passed + 9 platform skips + 1 pre-existing denoise flake (5f0f66c)"
 current_phase: 9
 current_phase_name: UI Rework
 progress:
@@ -15,6 +14,7 @@ progress:
   completed_phases: 10
   total_plans: 76
   completed_plans: 76
+state_head: 5f0f66cc727c48ed5b791353a64424ca97a7c088
 ---
 
 # Project State
@@ -418,6 +418,7 @@ None yet.
 | 261104-nar | Batch leveling — Apply to All Pages… in the Curves dialog (user request, the canonical scanlation workflow: grade one representative page, push chapter-wide, fix outliers per page): options dialog in the dark QSS template (scope All / Selected via FileTable ExtendedSelection + selected_paths, "skip likely color pages" heuristic COLOR_SPREAD_THRESHOLD=12.0 default ON, grayscale prep Luminance / R / G / B — the stain-buster single-channel mode; remembered via QSettings, scope transient); core to_grayscale + is_likely_color + patch_level channel param (pure numpy, 8-bit gray in RGB shape, never 1-bit); worker batch_level_pages (numpy-only body, loop-top abort, per-page failure isolation, gray→curve order, lazy-project pages materialized BEFORE grading so .mas edits survive); ONE image-only undo record per page — live record for the current page via the _apply_geometry_op image-only tail, _pending_level_undo first-visit seed popped in on_page_selected AFTER the Step-3 display load (reset-on-switch history makes eager cross-page pushes impossible), cleared at all session-swap seams; Curves dialog gray toggle keeps working image/histograms/picks/preview coherent via one-time conversion through the single _preview driver; executor died on a Zai quota wall mid-Task-3 — a continuation executor reconciled its uncommitted tree: all 4 failing tests were TEST-side (abort-emission expectation, QObject-bound progress spy for queued-thread emissions, materialization contract mirrored in the live-undo test), zero implementation changes in the reconcile; 33 new items (12 core + 11 dialog + 10 batch); suite 1702 collected = 1669 + 33 EXACT, full run 1700 passed + 2 environmental (clipboard/COM churn — one member flips even test-alone, documented signature; denoise loupe under load) | 2026-11-06 | c91256c | — | [261104-nar-batch-leveling-apply-curves-grading-to-m](./quick/261104-nar-batch-leveling-apply-curves-grading-to-m/) |
 | 43 | Apply to All Pages for Denoise and Sharpen (curves batch pattern generalized): in-dialog batch buttons + shared _start_batch_pages options engine (scope/skip-color/grayscale with per-op remembered keys), batch_denoise_pages/batch_sharpen_pages worker loops (gray->op, loop-top abort, per-page isolation), one image-only undo record per page via per-op first-visit seeds; suite 1725 = 1703 drifted baseline (80f0b7e pin) + 22 new, 1722 passed + 3 environmental (all green file-alone) | 2026-11-18 | aafc752 | — | — |
 | 261129-upk | Recent Fonts section at the top of the Inspector font selector (user request, default quick mode — no discussion/research/plan-check/verifier): non-selectable "Recent" header row + MRU families (installed only, cap 8) + 1px divider above the full list; the current family is present in BOTH sections with the combo index always on its Recent row (one settle protocol is the only place rows/filter/display/anchor change, inside a single blockSignals window); composing delegate keeps the per-family font preview; QSettings recentFonts persistence (MainWindow reader/writer + silent startup seed, recentFiles precedent); suite 1749 = 1725 + 24 new EXACT, full run 1739 passed + 9 platform skips + 1 pre-existing flake (denoise debounce leak in test_gui_image_dialogs — 13 passed file-alone at HEAD and at baseline 5cff344, mechanism reproduced on the baseline tree, not caused by this task; WINDOWS ledger entry 3) | 2026-11-29 | 5f0f66c | — | [261129-upk-add-a-recent-fonts-section-to-the-top-of](./quick/261129-upk-add-a-recent-fonts-section-to-the-top-of/) |
+| 45 | Default Save Project folder changed to _mas_project inside the album (was <album>/<album>.mas-project); app + docs + default-dir tests updated | 2026-12-01 | 7efd49f | — | — |
 
 ## Deferred Items
 
