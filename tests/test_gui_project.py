@@ -984,7 +984,7 @@ def test_page_switch_seeds_baseline_per_page_no_bleed(
 # signal path (action.trigger()) so the pre-fix crash propagates out of the
 # call and fails the test.
 # G-05-2: the Save As folder dialog must open at an EXISTING default
-# <chapter>.mas-project folder (the native dialog refuses a non-existent
+# _mas_project folder (the native dialog refuses a non-existent
 # default and silently falls back to the album root), and a cancelled or
 # redirected Save As must leave no stray self-created folder behind.
 
@@ -1046,7 +1046,7 @@ def test_save_project_trigger_saves_in_place(qtbot, tmp_path, monkeypatch) -> No
 @pytest.mark.gui
 def test_save_as_default_dir_precreated(qtbot, tmp_path, monkeypatch) -> None:
     """G-05-2 regression: ``_choose_project_dir`` pre-creates the default
-    ``<chapter>.mas-project`` folder BEFORE the dialog — the captured dir
+    ``_mas_project`` folder BEFORE the dialog — the captured dir
     argument (positional index 2 of the QFileDialog.getExistingDirectory
     call) must be an EXISTING directory. The native dialog refuses a
     non-existent default and silently falls back to the source parent,
@@ -1055,8 +1055,8 @@ def test_save_as_default_dir_precreated(qtbot, tmp_path, monkeypatch) -> None:
     chapter = tmp_path / "chapter"
     window = _make_window(qtbot, tmp_path, folder=chapter)
     # The computed default for a 2-page chapter session (D-02):
-    # <source-parent>/<chapter-name>.mas-project.
-    default = chapter / "chapter.mas-project"
+    # <source-parent>/_mas_project.
+    default = chapter / "_mas_project"
     calls = _stub_dir_dialog(monkeypatch, default)
 
     picked, created = window._choose_project_dir()
@@ -1071,11 +1071,11 @@ def test_save_as_default_dir_precreated(qtbot, tmp_path, monkeypatch) -> None:
 @pytest.mark.gui
 def test_save_as_cancel_cleanup(qtbot, tmp_path, monkeypatch) -> None:
     """G-05-2: cancelling the dialog removes the self-created empty default
-    folder — a cancelled Save As leaves NO stray ``.mas-project`` folder
+    folder — a cancelled Save As leaves NO stray ``_mas_project`` folder
     behind."""
     chapter = tmp_path / "chapter"
     window = _make_window(qtbot, tmp_path, folder=chapter)
-    default = chapter / "chapter.mas-project"
+    default = chapter / "_mas_project"
     _stub_dir_dialog(monkeypatch, None)  # cancel
 
     picked, created = window._choose_project_dir()
@@ -1092,7 +1092,7 @@ def test_save_as_different_pick_cleanup(qtbot, tmp_path, monkeypatch) -> None:
     folder — the save populates it)."""
     chapter = tmp_path / "chapter"
     window = _make_window(qtbot, tmp_path, folder=chapter)
-    default = chapter / "chapter.mas-project"
+    default = chapter / "_mas_project"
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir(exist_ok=True)
     _stub_dir_dialog(monkeypatch, elsewhere)
@@ -1108,7 +1108,7 @@ def test_save_as_different_pick_cleanup(qtbot, tmp_path, monkeypatch) -> None:
 def test_save_as_abort_removes_stray_default(qtbot, tmp_path, monkeypatch) -> None:
     """WR-01 regression: when the dialog accepts the pre-created default
     folder and the save then aborts BEFORE writing (duplicate page stems),
-    the empty self-created ``.mas-project`` folder must be removed — a
+    the empty self-created ``_mas_project`` folder must be removed — a
     failed Save As leaves no stray empty folder behind (plan 05-10
     must-have)."""
     chapter = tmp_path / "chapter"
@@ -1122,7 +1122,7 @@ def test_save_as_abort_removes_stray_default(qtbot, tmp_path, monkeypatch) -> No
     QApplication.processEvents()
     assert [imf.path.stem for imf in window.image_files] == ["page", "page"]
 
-    default = chapter / "chapter.mas-project"
+    default = chapter / "_mas_project"
     _stub_dir_dialog(monkeypatch, default)  # pick the pre-created default
     criticals = _capture_critical(monkeypatch)
 
@@ -1202,7 +1202,7 @@ def test_save_write_phase_exception_shows_dialog_and_cleans_stray(
     monkeypatch.setattr(
         "manga_ai_studio.core.project_io.build_page_entries", _boom
     )
-    default = chapter / "chapter.mas-project"
+    default = chapter / "_mas_project"
     _stub_dir_dialog(monkeypatch, default)  # pick the pre-created default
     criticals = _capture_critical(monkeypatch)
 
@@ -1525,7 +1525,7 @@ def test_duplicate_stem_among_clean_pages_still_aborts_pre_write(
     idx = next(i for i, imf in enumerate(window.image_files) if imf.path.stem == "dup")
     _dirty_page_idx(window, idx, add_box=False)
 
-    default = chapter / "dupes.mas-project"
+    default = chapter / "_mas_project"
     _stub_dir_dialog(monkeypatch, default)
     criticals = _capture_critical(monkeypatch)
 
@@ -1555,7 +1555,7 @@ def test_eligible_page_without_source_aborts_whole_save(
     ghost.path = chapter / "ghost.png"
     _dirty_page_idx(window, 1, add_box=False)
 
-    default = chapter / "chapter.mas-project"
+    default = chapter / "_mas_project"
     _stub_dir_dialog(monkeypatch, default)
     criticals = _capture_critical(monkeypatch)
 
@@ -1639,7 +1639,7 @@ def test_async_save_completion_bails_on_swapped_session(
     from manga_ai_studio.core.image_file import ImageFile
 
     chapter, window = _open_three_page_session(qtbot, tmp_path)
-    default = chapter / "chapter.mas-project"
+    default = chapter / "_mas_project"
     gen_before = window._session_generation
 
     import threading
@@ -1693,7 +1693,7 @@ def test_async_save_failure_keeps_flags_and_cleans_stray(
     monkeypatch.setattr(
         "manga_ai_studio.core.project_io.save_project_incremental", _boom
     )
-    default = chapter / "chapter.mas-project"
+    default = chapter / "_mas_project"
     _stub_dir_dialog(monkeypatch, default)
     criticals = _capture_critical(monkeypatch)
 

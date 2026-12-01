@@ -927,9 +927,9 @@ class MainWindow(QMainWindow):
         )
         self._refresh_recent_projects_menu()
 
-        # Save Project (D-07): writes the session as a <chapter>.mas-project/
-        # folder. Disabled until a page is open (refreshed in
-        # _refresh_action_states). Ctrl+S.
+        # Save Project (D-07): writes the session as a _mas_project/
+        # folder (default location beside the source pages). Disabled until
+        # a page is open (refreshed in _refresh_action_states). Ctrl+S.
         self.action_save_project = QAction("Save Project\u2026", self)
         self.action_save_project.setShortcut(QKeySequence("Ctrl+S"))
         self.action_save_project.setToolTip(
@@ -3577,10 +3577,11 @@ class MainWindow(QMainWindow):
     def _choose_project_dir(self) -> tuple[Path | None, bool]:
         """The Save Project As… folder dialog (D-02).
 
-        Defaults to ``<source-parent>/<chapter-name>.mas-project`` (the
-        sibling-of-source convention), or ``<image-parent>/<image-stem>
-        .mas-project`` for a single-image session. G-05-2 (plan 05-10): the
-        default folder is PRE-CREATED before the dialog — the native dialog
+        Defaults to ``<source-parent>/_mas_project`` — the project folder
+        lives INSIDE the album folder (quick: default-location change), or
+        ``<image-parent>/_mas_project`` for a single-image session. G-05-2
+        (plan 05-10): the default folder is PRE-CREATED before the dialog —
+        the native dialog
         refuses a non-existent default and silently falls back to the source
         parent, which is exactly how saves leaked into the album root. A
         self-created default that ends up unused (cancel / different pick)
@@ -3597,10 +3598,7 @@ class MainWindow(QMainWindow):
         before anything was written. Returns ``(None, created)`` on cancel.
         """
         first = self.image_files[0]
-        if len(self.image_files) == 1:
-            default = first.path.parent / f"{first.path.stem}.mas-project"
-        else:
-            default = first.path.parent / f"{first.path.parent.name}.mas-project"
+        default = first.path.parent / "_mas_project"
         created = False
         if not default.exists():
             try:

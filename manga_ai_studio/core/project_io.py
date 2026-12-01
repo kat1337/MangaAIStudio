@@ -11,7 +11,8 @@ no torch, no models — so it is safe to call from a worker thread and
 unit-testable headless (mirrors ``core/image_io.py``).
 
 The on-disk layout is a published, one-way format (CONTEXT D-01/D-02/D-03/
-D-04): a chapter is a ``<chapter>.mas-project/`` folder holding a plain-JSON
+D-04): a chapter is a project folder (by default ``_mas_project/`` beside
+the source pages) holding a plain-JSON
 ``manifest.json`` plus one self-contained ``<page>.mas`` per page. Each
 ``.mas`` is a custom container: a 12-byte header (magic ``b"MAS\x00"``,
 format version, entry count) + an entry table whose payloads are individually
@@ -615,7 +616,7 @@ def save_project(
     replaced — foreign folder content is untouched. Every file write is
     atomic (temp file + ``os.replace``).
 
-    :param project_dir: the ``<chapter>.mas-project/`` folder.
+    :param project_dir: the project folder (default ``_mas_project/``).
     :param project_name: the chapter/session name (UTF-8 in the manifest).
     :param page_files: ``(stem, entries)`` pairs in manifest order.
     :return: the manifest path.
@@ -659,7 +660,7 @@ def save_project_incremental(
     the manifest (the MainWindow's eligibility rule: a page is rebuilt when
     ``imf.dirty`` OR its ``<stem>.mas`` file is missing).
 
-    :param project_dir: the ``<chapter>.mas-project/`` folder.
+    :param project_dir: the project folder (default ``_mas_project/``).
     :param project_name: the chapter/session name (UTF-8 in the manifest).
     :param rebuilt_pages: ``(stem, entries)`` pairs to (re)write.
     :param all_stems: every page stem in manifest order.
