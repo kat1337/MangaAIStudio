@@ -25,7 +25,7 @@ import sys
 from typing import Sequence
 
 import numpy as np
-from natsort import natsorted
+from natsort import natsorted, ns
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from manga_ai_studio.core import project_io
@@ -104,7 +104,7 @@ def discover_images(directory: Path) -> list[Path]:
         for entry in directory.iterdir()
         if entry.is_file() and entry.suffix.lower() in project_io._IMAGE_SUFFIXES
     ]
-    return list(natsorted(found, key=lambda p: p.name))
+    return list(natsorted(found, key=lambda p: p.name, alg=ns.IGNORECASE))
 
 
 def _normalize_suffixes(mask_suffixes: Sequence[str]) -> tuple[str, ...]:
