@@ -216,21 +216,27 @@ def _decode_embedded_image(parsed: dict) -> np.ndarray:
     return arr
 
 
-def _resolve_original_ref(parsed: dict, fallback_path: Path) -> tuple[Path, bool]:
+def _resolve_original_ref(
+    parsed: dict, fallback_path: Path, *, base_dir: Path | None = None
+) -> tuple[Path, bool]:
     """Resolve a parsed page container's D-06 original reference (module-level).
 
     Extracted from the eager builder (quick-260907-nfq): when the persisted
-    original verifies (resolve + suffix + sha256), return
-    ``(original_path, True)``; otherwise return ``(fallback_path, False)`` —
-    the placeholder with the original stem so the sidebar shows the right
-    name (the 05-05 D-06 rule, shared by the eager and lazy builders).
+    original resolves (relative to ``base_dir`` / moved-project fallback +
+    suffix + sha256), return ``(resolved_path, True)``; otherwise return
+    ``(fallback_path, False)`` — the placeholder with the original stem so the
+    sidebar shows the right name (the 05-05 D-06 rule, shared by the eager and
+    lazy builders).
     """
     original = parsed.get("original")
     if isinstance(original, dict) and original.get("path"):
-        if project_io.verify_original(
-            original["path"], original.get("sha256", "") or ""
-        ):
-            return Path(original["path"]), True
+        resolved = project_io.resolve_original(
+            original["path"],
+            original.get("sha256", "") or "",
+            base_dir=base_dir if base_dir is not None else fallback_path.parent,
+        )
+        if resolved is not None:
+            return resolved, True
     return fallback_path, False
 
 
@@ -2836,12 +2842,12 @@ class MainWindow(QMainWindow):
         by_path: dict[str, ImageFile] = {}
         for p in candidates:
             imf = ImageFile(path=p, original_verified=True)
-            by_path[str(imf.path)] = imf
+            by_path[str(imf.path.resolve())] = imf
         for mas_path in mas_files:
             entries = project_io.load_page_file(mas_path)
             parsed = project_io.parse_page_entries(entries)
             imf = self._build_image_file_from_parsed(parsed, mas_path)
-            by_path[str(imf.path)] = imf
+            by_path[str(imf.path.resolve())] = imf
         ordered = [by_path[key] for key in natsorted(by_path, key=str)]
         if not ordered:  # pragma: no cover - mas_files non-empty implies >0
             self._set_pages(candidates)
@@ -4010,7 +4016,8 @@ class MainWindow(QMainWindow):
                             "original_path": payload["original_path"],
                             "original_sha256": original_sha,
                             **payload["planes"],
-                        }
+                        },
+                        base_dir=project_dir,
                     ),
                 )
             )
@@ -4329,7 +4336,7 @@ class MainWindow(QMainWindow):
         meta head only) — it has no ``mask``/``image_png``/plane keys.
         """
         original_ref, original_verified = _resolve_original_ref(
-            parsed, fallback_path
+            parsed, fallback_path, base_dir=page_mas_path.parent
         )
         imf = ImageFile(path=original_ref)
         imf.original_verified = original_verified

@@ -44,7 +44,7 @@ import os
 import struct
 import tempfile
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 from loguru import logger
@@ -527,7 +527,34 @@ def _pagebox_mask_from_json(mask_value: str, box) -> Image.Image | None:
 
 # --------------------------------------------------- page assembly + chapter
 
-def build_page_entries(page_state: dict) -> dict[str, bytes]:
+def format_original_path(
+    original_path: Path | str, base_dir: Path | None = None
+) -> str:
+    """Format an original image path for persistence inside ``.mas``.
+
+    When ``base_dir`` (the project directory containing the ``.mas`` file) is
+    provided, the path is stored relative to ``base_dir`` using POSIX ``/``
+    separators (e.g. ``../page_01.png``) so moving the chapter and project
+    folder together preserves the original-image reference. Falls back to the
+    absolute path string when no relative path exists (for example across
+    Windows drive letters).
+    """
+    raw = str(original_path)
+    if base_dir is None:
+        return raw
+    p = Path(original_path)
+    if not p.is_absolute():
+        return raw.replace("\\", "/")
+    try:
+        rel = os.path.relpath(p.resolve(), Path(base_dir).resolve())
+    except (OSError, ValueError):
+        return raw
+    return rel.replace("\\", "/")
+
+
+def build_page_entries(
+    page_state: dict, *, base_dir: Path | None = None
+) -> dict[str, bytes]:
     """Project a page's live state into its ``.mas`` entries (D-03/D-05).
 
     ``page_state`` is a plain dict carrying:
@@ -539,6 +566,11 @@ def build_page_entries(page_state: dict) -> dict[str, bytes]:
       (each an (H,W) uint8 0/255 numpy array or None — the 08-02 plane
       slots' raw binary form; D-08 raw-mask retention + the layered-model
       provenance the loader needs to restore planes without re-dilating).
+
+    When ``base_dir`` is provided (the directory holding the ``.mas`` file),
+    ``original_path`` is stored relative to ``base_dir`` via
+    :func:`format_original_path` so moving a project folder preserves Show
+    Original and sidebar thumbnails.
 
     Returns the entries dict: ``meta.json`` (UTF-8 JSON with the img/mask
     dims so load can reshape without trusting blob length alone),
@@ -565,7 +597,10 @@ def build_page_entries(page_state: dict) -> dict[str, bytes]:
     original = (
         None
         if original_path is None
-        else {"path": str(original_path), "sha256": original_sha256 or ""}
+        else {
+            "path": format_original_path(original_path, base_dir),
+            "sha256": original_sha256 or "",
+        }
     )
     meta = {
         "version": 1,
@@ -888,7 +923,105 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_original(original_path_str: str, expected_sha256: str) -> bool:
+def _extract_stored_names(path_str: str) -> tuple[str, str]:
+    """Return ``(filename, parent_name)`` from a POSIX or Windows path string."""
+    if "\\" in path_str or (len(path_str) >= 2 and path_str[1] == ":"):
+        pure: PureWindowsPath | PurePosixPath = PureWindowsPath(path_str)
+    else:
+        pure = PurePosixPath(path_str)
+    return pure.name, pure.parent.name
+
+
+def _verify_candidate(candidate: Path, expected_sha256: str) -> Path | None:
+    """Resolve ``candidate`` and return it iff suffix + sha256 match (T-05-03)."""
+    try:
+        resolved = candidate.resolve()
+    except (OSError, ValueError):
+        return None
+    if resolved.suffix.lower() not in _IMAGE_SUFFIXES:
+        return None
+    try:
+        if sha256_file(resolved) == expected_sha256:
+            return resolved
+    except OSError:
+        return None
+    return None
+
+
+def resolve_original(
+    original_path_str: str,
+    expected_sha256: str,
+    *,
+    base_dir: Path | None = None,
+) -> Path | None:
+    """D-06: resolve + verify a ``.mas`` original-image reference.
+
+    Returns the resolved ``Path`` iff the referenced original resolves to an
+    allowed image suffix AND its sha256 matches ``expected_sha256``; returns
+    ``None`` otherwise. Never raises (T-05-03).
+
+    Resolution order:
+      1. Direct reference: relative stored paths resolve against ``base_dir``
+         (the directory holding the ``.mas`` file), or CWD when omitted;
+         absolute stored paths check that location first.
+      2. Moved-project fallback (when ``base_dir`` is given and step 1 fails
+         — recovers legacy absolute-path ``.mas`` files and relocated folders):
+         checks ``base_dir / <filename>``, ``base_dir.parent / <filename>``,
+         and ``base_dir.parent / <stored_parent_name> / <filename>``.
+
+    Every candidate goes through ``Path.resolve()`` + ``_IMAGE_SUFFIXES`` +
+    exact SHA-256 verification (T-05-03).
+    """
+    if not original_path_str or not expected_sha256:
+        return None
+
+    raw = Path(original_path_str)
+    is_abs = raw.is_absolute() or (
+        len(original_path_str) >= 2
+        and original_path_str[1] == ":"
+        and original_path_str[0].isalpha()
+    )
+
+    candidates: list[Path] = []
+    if is_abs:
+        candidates.append(raw)
+    else:
+        rel = Path(original_path_str.replace("\\", "/"))
+        if base_dir is not None:
+            candidates.append(Path(base_dir) / rel)
+        else:
+            candidates.append(rel)
+
+    if base_dir is not None:
+        base = Path(base_dir)
+        filename, parent_name = _extract_stored_names(original_path_str)
+        if filename and filename not in (".", ".."):
+            candidates.append(base / filename)
+            candidates.append(base.parent / filename)
+            if parent_name and parent_name not in (".", ".."):
+                candidates.append(base.parent / parent_name / filename)
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            key = candidate.resolve()
+        except (OSError, ValueError):
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        verified = _verify_candidate(key, expected_sha256)
+        if verified is not None:
+            return verified
+    return None
+
+
+def verify_original(
+    original_path_str: str,
+    expected_sha256: str,
+    *,
+    base_dir: Path | None = None,
+) -> bool:
     """D-06: True iff the referenced original resolves, has an allowed image
     suffix, and its sha256 matches ``expected_sha256``.
 
@@ -899,16 +1032,12 @@ def verify_original(original_path_str: str, expected_sha256: str) -> bool:
     file fails the suffix gate; a matching-suffix wrong file fails the
     checksum.
     """
-    try:
-        resolved = Path(original_path_str).resolve()
-    except (OSError, ValueError):
-        return False
-    if resolved.suffix.lower() not in _IMAGE_SUFFIXES:
-        return False
-    try:
-        return sha256_file(resolved) == expected_sha256
-    except OSError:
-        return False
+    return (
+        resolve_original(
+            original_path_str, expected_sha256, base_dir=base_dir
+        )
+        is not None
+    )
 
 
 def find_sibling_manifest(page_mas_path: Path) -> Path | None:

@@ -1599,6 +1599,100 @@ def test_parse_page_entries_requires_image_after_meta_refactor(
     assert parsed["raw_packed"] is None
 
 
+# ===========================================================================
+# Relative original paths + moved-project legacy absolute-path recovery
+# ===========================================================================
+
+
+@pytest.mark.unit
+def test_format_original_path_and_build_page_entries_relative(tmp_path: Path) -> None:
+    """build_page_entries with base_dir stores POSIX relative paths in both
+    meta.json and original.json, and falls back to absolute on cross-drive."""
+    from manga_ai_studio.core.project_io import format_original_path
+
+    chapter = tmp_path / "chapter"
+    project_dir = chapter / "_mas_project"
+    project_dir.mkdir(parents=True)
+    img = chapter / "page_01.png"
+    arr = np.full((12, 16, 3), 90, dtype=np.uint8)
+    Image.fromarray(arr).save(img)
+
+    assert format_original_path(img, project_dir) == "../page_01.png"
+    assert format_original_path(img, chapter) == "page_01.png"
+    assert format_original_path(Path("../page_01.png"), project_dir) == "../page_01.png"
+    assert format_original_path(img, None) == str(img)
+
+    entries = build_page_entries(
+        {
+            "boxes": [],
+            "image_rgb": arr,
+            "mask_bin": None,
+            "geometry_altered": False,
+            "original_path": img,
+            "original_sha256": "cd" * 32,
+        },
+        base_dir=project_dir,
+    )
+    parsed = parse_page_entries(entries)
+    assert parsed["original"]["path"] == "../page_01.png"
+    assert parsed["meta"]["original"]["path"] == "../page_01.png"
+
+
+@pytest.mark.unit
+def test_resolve_original_relative_and_moved_legacy_absolute(tmp_path: Path) -> None:
+    """resolve_original resolves relative paths against base_dir and recovers
+    moved projects whose .mas files stored legacy absolute paths — while still
+    enforcing suffix + SHA-256 verification (T-05-03)."""
+    from manga_ai_studio.core.project_io import (
+        resolve_original,
+        sha256_file,
+        verify_original,
+    )
+
+    # 1. Default layout: <chapter>/page_01.png + <chapter>/_mas_project/
+    moved = tmp_path / "new_location" / "chapter"
+    project_dir = moved / "_mas_project"
+    project_dir.mkdir(parents=True)
+    img = moved / "page_01.png"
+    Image.fromarray(np.full((10, 10, 3), 123, dtype=np.uint8)).save(img)
+    digest = sha256_file(img)
+
+    # Relative ref resolves against base_dir
+    assert resolve_original("../page_01.png", digest, base_dir=project_dir) == img.resolve()
+    assert verify_original("../page_01.png", digest, base_dir=project_dir) is True
+
+    # Legacy Windows-style absolute path from a moved/deleted folder recovers via base_dir.parent
+    stale_abs = r"C:\NonExistentOldDrive\OldFolder\page_01.png"
+    assert resolve_original(stale_abs, digest, base_dir=project_dir) == img.resolve()
+    assert verify_original(stale_abs, digest, base_dir=project_dir) is True
+
+    # 2. Same-dir layout: .mas beside image
+    assert resolve_original(stale_abs, digest, base_dir=moved) == img.resolve()
+
+    # 3. Sibling project dir layout: <root>/chapter/page_01.png + <root>/chapter.mas-project/
+    sibling_proj = tmp_path / "new_location" / "chapter.mas-project"
+    sibling_proj.mkdir()
+    stale_sibling_abs = r"C:\NonExistentOldDrive\chapter\page_01.png"
+    assert (
+        resolve_original(stale_sibling_abs, digest, base_dir=sibling_proj)
+        == img.resolve()
+    )
+
+    # 4. Security / checksum gates still hold on fallback candidates (T-05-03)
+    assert resolve_original(stale_abs, "0" * 64, base_dir=project_dir) is None
+    assert resolve_original(stale_abs, "", base_dir=project_dir) is None
+    note = moved / "note.txt"
+    note.write_text("not an image", encoding="utf-8")
+    assert (
+        resolve_original(
+            r"C:\NonExistentOldDrive\note.txt",
+            sha256_file(note),
+            base_dir=project_dir,
+        )
+        is None
+    )
+
+
 @pytest.mark.unit
 def test_image_file_lazy_slots_default_none() -> None:
     """ImageFile carries the quick-260907-nfq lazy slots with None defaults;

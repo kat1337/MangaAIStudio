@@ -413,7 +413,10 @@ def test_import_project_full_mas_round_trip(tmp_path: Path, plane: str) -> None:
     assert int((p1["mask"] == 255).sum()) == 100
     assert p1["mask"][4:14, 4:14].min() == 255
     assert p1["original"] is not None
-    assert project_io.verify_original(p1["original"]["path"], p1["original"]["sha256"])
+    assert p1["original"]["path"] == "../page_1.png"
+    assert project_io.verify_original(
+        p1["original"]["path"], p1["original"]["sha256"], base_dir=found.parent
+    )
 
     if plane == "manual":
         assert p1["manual_packed"] is not None
@@ -438,7 +441,21 @@ def test_import_project_full_mas_round_trip(tmp_path: Path, plane: str) -> None:
     assert p10["mask"] is None
     assert p10["manual_packed"] is None
     assert p10["auto_packed"] is None
-    assert project_io.verify_original(p10["original"]["path"], p10["original"]["sha256"])
+    assert p10["original"] is not None
+    assert p10["original"]["path"] == "../page_10.png"
+    assert project_io.verify_original(
+        p10["original"]["path"], p10["original"]["sha256"], base_dir=found.parent
+    )
+
+    # Moving the chapter folder keeps relative original references valid
+    moved = tmp_path / "relocated_chapter_07"
+    imgs.rename(moved)
+    moved_project = moved / "_mas_project"
+    assert project_io.resolve_original(
+        p1["original"]["path"],
+        p1["original"]["sha256"],
+        base_dir=moved_project,
+    ) == (moved / "page_1.png").resolve()
 
 
 # ---------------------------- Test 6: Existing project safety, merge, dry-run

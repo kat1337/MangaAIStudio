@@ -2308,6 +2308,116 @@ def test_lazy_incremental_save_untouched_mas_bytes_identical(
     assert not window2._session_dirty()
 
 
+def _sidebar_thumbnail_is_rendered(window: MainWindow, row: int) -> bool:
+    """True when row's sidebar icon contains real image pixels (not pad-only)."""
+    from manga_ai_studio.core.image_file import THUMBNAIL_PAD_COLOR, THUMBNAIL_SIZE
+
+    item = window.file_table._model.item(row)
+    assert item is not None
+    icon = item.icon()
+    if icon.isNull():
+        return False
+    qimg = icon.pixmap(THUMBNAIL_SIZE, THUMBNAIL_SIZE).toImage().convertToFormat(
+        QImage.Format.Format_RGB888
+    )
+    if qimg.isNull():
+        return False
+    c = qimg.pixelColor(qimg.width() // 2, qimg.height() // 2)
+    return (c.red(), c.green(), c.blue()) != THUMBNAIL_PAD_COLOR
+
+
+@pytest.mark.gui
+def test_moved_project_preserves_show_original_and_sidebar_thumbnails(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Saving a project stores relative original paths so moving the folder
+    keeps Show Original (P) and left sidebar thumbnails working."""
+    chapter = tmp_path / "old_dir" / "chapter"
+    window = _make_window(qtbot, tmp_path, folder=chapter)
+    pristine = _seed_two_tone(chapter / "page_01.png", (200, 40, 40), (30, 60, 90))
+    edited = np.flipud(pristine).copy()
+    window.image_files[0].current_image = edited
+    window.canvas.set_image_from_numpy(edited)
+    _dirty(window)
+
+    project_dir = chapter / "_mas_project"
+    _save_as(window, project_dir, monkeypatch, qtbot=qtbot)
+
+    # Confirm .mas persisted a relative path (not an absolute path).
+    saved_entries = project_io.parse_page_entries(
+        project_io.load_page_file(project_dir / "page_01.mas")
+    )
+    assert saved_entries["original"]["path"] == "../page_01.png"
+
+    # Move the whole chapter folder (images + _mas_project) somewhere else.
+    moved_chapter = tmp_path / "new_dir" / "chapter_moved"
+    moved_chapter.parent.mkdir(parents=True, exist_ok=True)
+    chapter.rename(moved_chapter)
+    moved_project = moved_chapter / "_mas_project"
+
+    window2 = _open_saved_project(qtbot, tmp_path, monkeypatch, moved_project)
+    assert all(imf.original_verified for imf in window2.image_files)
+    assert window2.image_files[0].path == (moved_chapter / "page_01.png").resolve()
+    assert window2.action_show_original.isEnabled()
+    window2.canvas.show_original(True)
+    assert np.array_equal(window2.canvas.get_image_numpy(), pristine)
+    window2.canvas.show_original(False)
+    assert np.array_equal(window2.canvas.get_image_numpy(), edited)
+    assert _sidebar_thumbnail_is_rendered(window2, 0)
+    assert _sidebar_thumbnail_is_rendered(window2, 1)
+
+
+@pytest.mark.gui
+def test_moved_legacy_absolute_path_project_recovers_original_and_thumbnails(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """A pre-fix project whose .mas stored an old absolute path recovers Show
+    Original (P) and left sidebar thumbnails after moving, and upgrades to a
+    relative path when saved again."""
+    moved_chapter = tmp_path / "moved_chapter"
+    moved_chapter.mkdir(parents=True)
+    pristine = _seed_two_tone(
+        moved_chapter / "page_01.png", (210, 50, 30), (20, 80, 140)
+    )
+    edited = np.flipud(pristine).copy()
+    digest = project_io.sha256_file(moved_chapter / "page_01.png")
+
+    project_dir = moved_chapter / "_mas_project"
+    stale_old_path = tmp_path / "deleted_old_folder" / "page_01.png"
+    legacy_entries = project_io.build_page_entries(
+        {
+            "boxes": [],
+            "image_rgb": edited,
+            "mask_bin": None,
+            "geometry_altered": False,
+            "original_path": stale_old_path,
+            "original_sha256": digest,
+        }
+    )
+    project_io.save_project(
+        project_dir, "legacy_ch", [("page_01", legacy_entries)]
+    )
+
+    window = _open_saved_project(qtbot, tmp_path, monkeypatch, project_dir)
+    assert window.image_files[0].original_verified is True
+    assert window.image_files[0].path == (moved_chapter / "page_01.png").resolve()
+    assert window.action_show_original.isEnabled()
+    window.canvas.show_original(True)
+    assert np.array_equal(window.canvas.get_image_numpy(), pristine)
+    window.canvas.show_original(False)
+    assert np.array_equal(window.canvas.get_image_numpy(), edited)
+    assert _sidebar_thumbnail_is_rendered(window, 0)
+
+    # Re-saving upgrades the .mas original ref to a relative path.
+    _dirty(window)
+    window._save_project()
+    _wait_save_done(qtbot, window)
+    upgraded = project_io.parse_page_entries(
+        project_io.load_page_file(project_dir / "page_01.mas")
+    )
+    assert upgraded["original"]["path"] == "../page_01.png"
+
+
 @pytest.mark.gui
 def test_lazy_visit_state_round_trip_no_bleed(qtbot, tmp_path, monkeypatch) -> None:
     """The outgoing-flush round trip works through a materialized page:

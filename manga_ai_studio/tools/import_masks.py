@@ -470,6 +470,8 @@ def _build_fresh_page_entries(
     image_rgb: np.ndarray,
     mask_bin: np.ndarray | None,
     plane: str,
+    *,
+    base_dir: Path | None = None,
 ) -> dict[str, bytes]:
     page_state = {
         "boxes": [],
@@ -485,7 +487,7 @@ def _build_fresh_page_entries(
             mask_bin if (plane == "auto" and mask_bin is not None) else None
         ),
     }
-    return project_io.build_page_entries(page_state)
+    return project_io.build_page_entries(page_state, base_dir=base_dir)
 
 
 def import_project(
@@ -621,11 +623,22 @@ def import_project(
 
                     orig_ref = parsed["original"] or meta.get("original")
                     if isinstance(orig_ref, dict) and orig_ref.get("path"):
-                        original_path = Path(orig_ref["path"])
                         original_sha256 = str(orig_ref.get("sha256", ""))
+                        resolved_orig = project_io.resolve_original(
+                            orig_ref["path"],
+                            original_sha256,
+                            base_dir=target_dir,
+                        )
+                        if resolved_orig is not None:
+                            original_path = resolved_orig
+                            merge_base_dir: Path | None = target_dir
+                        else:
+                            original_path = Path(orig_ref["path"])
+                            merge_base_dir = None
                     else:
                         original_path = image_path.resolve()
                         original_sha256 = project_io.sha256_file(image_path)
+                        merge_base_dir = target_dir
 
                     raw_bin = (
                         unpack_binary(
@@ -682,7 +695,12 @@ def import_project(
                         "erase_binary": erase_bin,
                     }
                     rebuilt_pages.append(
-                        (target_stem, project_io.build_page_entries(merged_state))
+                        (
+                            target_stem,
+                            project_io.build_page_entries(
+                                merged_state, base_dir=merge_base_dir
+                            ),
+                        )
                     )
 
                 reports.append(
@@ -717,7 +735,11 @@ def import_project(
                         (
                             target_stem,
                             _build_fresh_page_entries(
-                                image_path, image_rgb, mask_bin, plane
+                                image_path,
+                                image_rgb,
+                                mask_bin,
+                                plane,
+                                base_dir=target_dir,
                             ),
                         )
                     )
@@ -789,7 +811,11 @@ def import_project(
                 (
                     stem,
                     _build_fresh_page_entries(
-                        image_path, image_rgb, mask_bin, plane
+                        image_path,
+                        image_rgb,
+                        mask_bin,
+                        plane,
+                        base_dir=target_dir,
                     ),
                 )
             )
