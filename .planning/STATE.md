@@ -1,12 +1,13 @@
 ---
-gsd_state_version: 1.0
+gsd_state_version: "1.0"
 milestone: v1.2
-milestone_name: Masker & Selective Inpaint + UI Rework
 status: Awaiting next milestone
 stopped_at: Completed quick task 260917-x3j — reusable SFX/text stamp library (global + per-project, drag-onto-page)
-last_updated: "2026-12-01T04:50:00Z"
+last_updated: "2026-12-02T18:07:40.911Z"
 last_activity: 2026-12-01
 last_activity_desc: "Completed quick task 261201-w8z: Headless CLI (`manga_ai_studio.tools.import_masks` + `import_masks.bat`) to import original images and Photoshop/Affinity mask layers into a MAS `_mas_project/` (alpha/luma auto-detect, manual/auto plane, `--merge`/`--overwrite`/`--dry-run`); suite 1767 = 1749 + 18 new (1758 passed, 9 skipped, 0 failed) (c18ebd0)"
+state_head: feac950b33bbf0ddadb22f8fef995b679bd5a58c
+milestone_name: Masker & Selective Inpaint + UI Rework
 current_phase: 9
 current_phase_name: UI Rework
 progress:
@@ -14,7 +15,6 @@ progress:
   completed_phases: 10
   total_plans: 76
   completed_plans: 76
-state_head: c18ebd0
 ---
 
 # Project State
@@ -420,6 +420,7 @@ None yet.
 | 261129-upk | Recent Fonts section at the top of the Inspector font selector (user request, default quick mode — no discussion/research/plan-check/verifier): non-selectable "Recent" header row + MRU families (installed only, cap 8) + 1px divider above the full list; the current family is present in BOTH sections with the combo index always on its Recent row (one settle protocol is the only place rows/filter/display/anchor change, inside a single blockSignals window); composing delegate keeps the per-family font preview; QSettings recentFonts persistence (MainWindow reader/writer + silent startup seed, recentFiles precedent); suite 1749 = 1725 + 24 new EXACT, full run 1739 passed + 9 platform skips + 1 pre-existing flake (denoise debounce leak in test_gui_image_dialogs — 13 passed file-alone at HEAD and at baseline 5cff344, mechanism reproduced on the baseline tree, not caused by this task; WINDOWS ledger entry 3) | 2026-11-29 | 5f0f66c | — | [261129-upk-add-a-recent-fonts-section-to-the-top-of](./quick/261129-upk-add-a-recent-fonts-section-to-the-top-of/) |
 | 45 | Default Save Project folder changed to _mas_project inside the album (was <album>/<album>.mas-project); app + docs + default-dir tests updated | 2026-12-01 | 7efd49f | — | — |
 | 261201-w8z | Small CLI tool to import original images and mask layers from Photoshop/Affinity into a MAS project (`manga_ai_studio.tools.import_masks` + `import_masks.bat`): auto-detects transparent alpha vs grayscale/RGB/16-bit luma masks, matches by stem/suffix/order, writes verified `_mas_project/` via `project_io` (manual or auto plane) with `--merge`/`--overwrite`/`--dry-run`; 18 new unit & round-trip tests; full headless suite 1758 passed, 9 skipped, 0 failed | 2026-12-01 | c18ebd0 | — | [261201-w8z-small-cli-tool-to-import-original-images](./quick/261201-w8z-small-cli-tool-to-import-original-images/) |
+| 47 | Store relative original paths in .mas and recover moved projects | 2026-12-02 | feac950 | — | — |
 
 ## Deferred Items
 
