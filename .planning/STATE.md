@@ -3,9 +3,9 @@ gsd_state_version: "1.0"
 milestone: v1.2
 status: Awaiting next milestone
 stopped_at: Completed quick task 260917-x3j — reusable SFX/text stamp library (global + per-project, drag-onto-page)
-last_updated: "2026-12-02T18:07:40.911Z"
-last_activity: 2026-12-01
-last_activity_desc: "Completed quick task 261201-w8z: Headless CLI (`manga_ai_studio.tools.import_masks` + `import_masks.bat`) to import original images and Photoshop/Affinity mask layers into a MAS `_mas_project/` (alpha/luma auto-detect, manual/auto plane, `--merge`/`--overwrite`/`--dry-run`); suite 1767 = 1749 + 18 new (1758 passed, 9 skipped, 0 failed) (c18ebd0)"
+last_updated: "2026-12-03T03:35:00.000Z"
+last_activity: 2026-12-02
+last_activity_desc: "Completed quick task 261202-uvy: Standalone FLUX.3 Image Klein (AD-Q4_K via stable-diffusion.cpp CUDA 12) manga-cleaning CLI and zero-dependency IOPaint-style brush-mask web UI in C:/Src/flux3-klein-smoke/, verified live on RTX 4070 Laptop 8 GB (speech bubble + SFX over screentone, ~40s @ 8 steps, 6.53–6.64 GiB peak VRAM with auto --max-vram)"
 state_head: feac950b33bbf0ddadb22f8fef995b679bd5a58c
 milestone_name: Masker & Selective Inpaint + UI Rework
 current_phase: 9
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-19)
 Phase: Milestone v1.2 complete
 Plan: —
 Status: Awaiting next milestone
-Last activity: 2026-12-01 - Completed quick task 261201-w8z: Small CLI tool to import original images and mask layers from Photoshop/Affinity into a MAS project (c18ebd0)
+Last activity: 2026-12-02 - Completed quick task 261202-uvy: Standalone FLUX.3 Image Klein manga-cleaning smoke test & IOPaint-style brush-mask UI in C:\Src\flux3-klein-smoke\
 
 ## Performance Metrics
 
@@ -421,6 +421,7 @@ None yet.
 | 45 | Default Save Project folder changed to _mas_project inside the album (was <album>/<album>.mas-project); app + docs + default-dir tests updated | 2026-12-01 | 7efd49f | — | — |
 | 261201-w8z | Small CLI tool to import original images and mask layers from Photoshop/Affinity into a MAS project (`manga_ai_studio.tools.import_masks` + `import_masks.bat`): auto-detects transparent alpha vs grayscale/RGB/16-bit luma masks, matches by stem/suffix/order, writes verified `_mas_project/` via `project_io` (manual or auto plane) with `--merge`/`--overwrite`/`--dry-run`; 18 new unit & round-trip tests; full headless suite 1758 passed, 9 skipped, 0 failed | 2026-12-01 | c18ebd0 | — | [261201-w8z-small-cli-tool-to-import-original-images](./quick/261201-w8z-small-cli-tool-to-import-original-images/) |
 | 47 | Store relative original paths in .mas and recover moved projects | 2026-12-02 | feac950 | — | — |
+| 261202-uvy | Standalone FLUX.3 Image Klein (`AD-Q4_K` via `stable-diffusion.cpp` CUDA 12) manga-cleaning CLI + zero-dependency IOPaint-style brush-mask web UI in `C:/Src/flux3-klein-smoke/` (`setup.py`, `clean_core.py`, `clean_ui.py`, `start_ui.bat`, `smoke_test.py`, `README.md`): verified live on RTX 4070 Laptop 8 GB (speech bubble & SFX-over-screentone cleans, ~40s @ 8 steps, 6.53–6.64 GiB peak VRAM via auto `--max-vram` segmentation; `highlight` mask-hint best; bit-exact outside mask; zero MAS repo source changes) | 2026-12-02 | — (external) | — | [261202-uvy-set-up-standalone-flux-2-klein-flux-3-kl](./quick/261202-uvy-set-up-standalone-flux-2-klein-flux-3-kl/) |
 
 ## Deferred Items
 
