@@ -96,6 +96,12 @@ Tested on `C:/Src/chandra-smoke/test_pages/006.jpg` (`1200x1744`, `768x768` padd
 - `clean_ui.py`: failed cleans dump the full copyable error into the log panel (auto-opened) + **Copy Log** button (clipboard API with fallback); error toast lasts 12s and points at the panel.
 - Ladder verified live: it fired 3/3 attempts correctly under a real contention window; exact previously-failing smoke run then passed at 18.8–19.1s (peak 6.25–6.42 GiB, `outside_exact=True`); mmap probe green at the same tight budget.
 
+## Post-Completion Fix 2 (2026-12-03 — user-reported composite shadow + paint input lag)
+
+- **Shadow around cleaned mask:** the model regenerates the whole inference crop and often erases beyond the painted mask; the old dilate 6px + feather 8px composite band (~30px soft ring) blended that wider regeneration into the result as a dark halo. Defaults tightened to **dilate 2 / feather 3** everywhere (`clean_core`, `smoke_test`, UI inputs + server clamps); verified live with a mask-boundary zoom strip (`out/boundary_check.png`) — SFX gone, screentone seamless, no halo.
+- **Paint input lag on huge pages:** undo snapshots were full-canvas `getImageData` GPU→CPU readbacks on every mousedown, plus a full mask-canvas mutation + re-render per mousemove. Now: snapshots are GPU-side canvas copies (`drawImage` canvas→canvas), renders are rAF-coalesced (`scheduleRender`), and stroke segments are rAF-batched (`queueStrokeSegment`/`flushPendingSegments`, flushed synchronously on mouseup); `MAX_HISTORY` 20 → 12 (snapshot byte-cost is unchanged per entry, canvases vs ImageData).
+- Python `py_compile` + embedded-JS `node --check` both green; live GPU run 31.0s, peak 6.09 GiB, `outside_exact=True`.
+
 ## Self-Check: PASSED
 
 - Verified all 6 files exist in `C:/Src/flux3-klein-smoke/` (`setup.py`, `clean_core.py`, `clean_ui.py`, `start_ui.bat`, `smoke_test.py`, `README.md`).
