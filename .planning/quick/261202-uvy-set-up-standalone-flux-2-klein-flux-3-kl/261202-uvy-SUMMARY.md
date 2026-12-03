@@ -86,6 +86,16 @@ Tested on `C:/Src/chandra-smoke/test_pages/006.jpg` (`1200x1744`, `768x768` padd
 - **Fix:** Added `query_free_vram_mb()` and `compute_auto_max_vram_gb()` in `clean_core.py` to pass `--max-vram <free_gb - 0.75>` (when `< 6.4 GiB` is free) plus `--vae-tiling` for crops `> 768` px or tight VRAM (`< 2.6 GiB`). This activates `ggml_graph_cut` automatic segmentation (`44 segments`), cuts peak total GPU VRAM from 7.33 GiB to 6.53–6.64 GiB, improves speed (~40s at 8 steps vs WDDM spill), and passed 3/3 consecutive runs with zero failures.
 - **Files modified:** `C:/Src/flux3-klein-smoke/clean_core.py`, `C:/Src/flux3-klein-smoke/README.md`
 
+## Post-Completion Fix (2026-12-03 — user-reported UI clean failure)
+
+**Symptom:** UI clean failed at `vae encode` with `graph capacity exceeded. Requested 11888016 bytes, 0 bytes available … pending device commit is 760872596 bytes`. Root cause: the old `free_gb - 0.75` auto-`--max-vram` margin was too tight under WDDM device-commit noise when desktop VRAM usage was higher than during the original test runs.
+
+**Fixes (all in `C:/Src/flux3-klein-smoke/`, zero MAS repo changes):**
+- `clean_core.py`: margin raised 0.75 → **1.25 GiB**; new memory-failure **retry ladder** (`is_memory_failure` heuristic + `compute_retry_max_vram_gb`) — retries with forced `--vae-tiling` and progressively tighter budgets (`free - 2.0`, then `free - 2.75` **+ `--mmap`**, clamped ≥ 2.2, live free VRAM re-queried per attempt). The mmap rung covers the host-side twin failure observed live during verification (`RAM graph capacity exceeded … flux3 segment 32/44 failed`), which tightening alone cannot fix — disk-backed weights bypass the RAM staging graph at no speed cost.
+- Every run (success or failure) now persists full command + log to `out\last_run.log`; errors cite that path.
+- `clean_ui.py`: failed cleans dump the full copyable error into the log panel (auto-opened) + **Copy Log** button (clipboard API with fallback); error toast lasts 12s and points at the panel.
+- Ladder verified live: it fired 3/3 attempts correctly under a real contention window; exact previously-failing smoke run then passed at 18.8–19.1s (peak 6.25–6.42 GiB, `outside_exact=True`); mmap probe green at the same tight budget.
+
 ## Self-Check: PASSED
 
 - Verified all 6 files exist in `C:/Src/flux3-klein-smoke/` (`setup.py`, `clean_core.py`, `clean_ui.py`, `start_ui.bat`, `smoke_test.py`, `README.md`).
