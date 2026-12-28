@@ -3,9 +3,9 @@ gsd_state_version: "1.0"
 milestone: v1.2
 status: Awaiting next milestone
 stopped_at: Completed quick task 260917-x3j — reusable SFX/text stamp library (global + per-project, drag-onto-page)
-last_updated: "2026-12-03T03:35:00.000Z"
-last_activity: 2026-12-02
-last_activity_desc: "Completed quick task 261202-uvy: Standalone FLUX.3 Image Klein (AD-Q4_K via stable-diffusion.cpp CUDA 12) manga-cleaning CLI and zero-dependency IOPaint-style brush-mask web UI in C:/Src/flux3-klein-smoke/, verified live on RTX 4070 Laptop 8 GB (speech bubble + SFX over screentone, ~40s @ 8 steps, 6.53–6.64 GiB peak VRAM with auto --max-vram)"
+last_updated: "2026-12-28T23:39:10.000Z"
+last_activity: 2026-12-28
+last_activity_desc: "Fast-task investigation: HF mayocream/lama-manga checked as candidate 2nd inpainting model + toggle — found to be the SAME weights as anime-manga-big-lama.pt (prefix-strip-only safetensors repackaging, FP32 preserved); toggle skipped — identical outputs, zero quality delta"
 state_head: feac950b33bbf0ddadb22f8fef995b679bd5a58c
 milestone_name: Masker & Selective Inpaint + UI Rework
 current_phase: 9
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-19)
 Phase: Milestone v1.2 complete
 Plan: —
 Status: Awaiting next milestone
-Last activity: 2026-12-02 - Completed quick task 261202-uvy: Standalone FLUX.3 Image Klein manga-cleaning smoke test & IOPaint-style brush-mask UI in C:\Src\flux3-klein-smoke\
+Last activity: 2026-12-28 - Fast-task investigation: HF mayocream/lama-manga = same weights as anime-manga-big-lama.pt (safetensors repackaging); model toggle skipped — identical outputs
 
 ## Performance Metrics
 
@@ -422,6 +422,7 @@ None yet.
 | 261201-w8z | Small CLI tool to import original images and mask layers from Photoshop/Affinity into a MAS project (`manga_ai_studio.tools.import_masks` + `import_masks.bat`): auto-detects transparent alpha vs grayscale/RGB/16-bit luma masks, matches by stem/suffix/order, writes verified `_mas_project/` via `project_io` (manual or auto plane) with `--merge`/`--overwrite`/`--dry-run`; 18 new unit & round-trip tests; full headless suite 1758 passed, 9 skipped, 0 failed | 2026-12-01 | c18ebd0 | — | [261201-w8z-small-cli-tool-to-import-original-images](./quick/261201-w8z-small-cli-tool-to-import-original-images/) |
 | 47 | Store relative original paths in .mas and recover moved projects | 2026-12-02 | feac950 | — | — |
 | 261202-uvy | Standalone FLUX.3 Image Klein (`AD-Q4_K` via `stable-diffusion.cpp` CUDA 12) manga-cleaning CLI + zero-dependency IOPaint-style brush-mask web UI in `C:/Src/flux3-klein-smoke/` (`setup.py`, `clean_core.py`, `clean_ui.py`, `start_ui.bat`, `smoke_test.py`, `README.md`): verified live on RTX 4070 Laptop 8 GB (speech bubble & SFX-over-screentone cleans, ~40s @ 8 steps, 6.53–6.64 GiB peak VRAM via auto `--max-vram` segmentation; `highlight` mask-hint best; bit-exact outside mask; zero MAS repo source changes) | 2026-12-02 | — (external) | — | [261202-uvy-set-up-standalone-flux-2-klein-flux-3-kl](./quick/261202-uvy-set-up-standalone-flux-2-klein-flux-3-kl/) |
+| 48 | HF `mayocream/lama-manga` investigated as candidate 2nd inpainting model + toggle vs classic: SAME weights as `anime-manga-big-lama.pt` — HF repo's own config.json declares `source_checkpoint` = our exact `INPAINTING_URL` (model_downloader.py:21); conversion strips only the TorchScript `model.generator.` prefix, FP32 tensors preserved (989 tensors, ~204 MB safetensors). Loading it would require vendoring LaMa's FFC generator architecture (SimpleLama is `torch.jit.load`-only, cannot read safetensors) + new adapter/download path — significant work for zero quality delta. Decision: SKIPPED (user choice); classic model stays the only inpainting model | 2026-12-28 | — (docs-only) | — | — |
 
 ## Deferred Items
 
