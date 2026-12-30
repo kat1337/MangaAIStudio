@@ -113,10 +113,10 @@ def _canvas_with_image(qtbot, size: int = 100) -> EditorCanvas:
 
 @pytest.mark.gui
 def test_toolmode_ocr_grab_exists_and_stringifies() -> None:
-    """ToolMode.OCR_GRAB is the 8th member and its value is "ocr_grab"."""
+    """ToolMode.OCR_GRAB is the final member and its value is "ocr_grab"."""
     assert ToolMode.OCR_GRAB.value == "ocr_grab"
-    # 8 exclusive tools total.
-    assert len(ToolMode) == 8
+    # 9 exclusive tools total (Color Brush sits before Crop; OCR_GRAB stays last).
+    assert len(ToolMode) == 9
     # Screen tool comes last, after the canvas-geometry tools.
     assert list(ToolMode)[-1] is ToolMode.OCR_GRAB
 

@@ -92,10 +92,10 @@ def test_strip_membership_and_exclusivity(qtbot, tmp_path) -> None:
         # QToolBar auto-creates an internal extension-popup button — not ours.
         if b.objectName() != "qt_toolbar_ext_button"
     ]
-    assert len(buttons) == 10
+    assert len(buttons) == 11
 
     actions = strip.tool_group.actions()
-    assert len(actions) == 8
+    assert len(actions) == 9
     assert strip.tool_group.isExclusive()
     for act in actions:
         assert act.isCheckable()
@@ -107,6 +107,7 @@ def test_strip_membership_and_exclusivity(qtbot, tmp_path) -> None:
         ToolMode.LASSO,
         ToolMode.ERASER,
         ToolMode.RESTORE,
+        ToolMode.COLOR_BRUSH,
         ToolMode.CROP,
         ToolMode.OCR_GRAB,
     }
@@ -151,8 +152,8 @@ def test_strip_divider_between_crop_and_detect(qtbot, tmp_path) -> None:
     after = [a.defaultWidget() for a in acts[sep_idx + 1 :]]
 
     # Six tool buttons above the divider... (+ Restore, quick-260828-l3l: 7;
-    # + OCR Grab, quick-260901-wmn: 8)
-    assert len(before) == 8
+    # + OCR Grab, quick-260901-wmn: 8; + Color Brush, quick-261229-veh: 9)
+    assert len(before) == 9
     tool_buttons = [
         b
         for b in before
@@ -239,6 +240,7 @@ _ICON_NAMES = [
     "lasso",
     "eraser",
     "restore",
+    "color-brush",
     "crop",
     "ocr-grab",
     "detect-text",
@@ -366,11 +368,12 @@ def test_strip_has_restore_action_carrying_toolmode(qtbot, tmp_path) -> None:
     assert strip.action_restore.data() == ToolMode.RESTORE
     assert strip.action_restore.actionGroup() is strip.tool_group
     assert strip.action_restore.isCheckable()
-    assert len(strip.tool_group.actions()) == 8
-    # Restore sits after Eraser, before Crop (destructive/geometry last).
+    assert len(strip.tool_group.actions()) == 9
+    # Restore sits after Eraser, followed by Color Brush, then Crop.
     order = [strip._action_to_tool[a] for a in strip.tool_group.actions()]
     assert order.index(ToolMode.RESTORE) == order.index(ToolMode.ERASER) + 1
-    assert order.index(ToolMode.CROP) == order.index(ToolMode.RESTORE) + 1
+    assert order.index(ToolMode.COLOR_BRUSH) == order.index(ToolMode.RESTORE) + 1
+    assert order.index(ToolMode.CROP) == order.index(ToolMode.COLOR_BRUSH) + 1
     # The tooltip carries the O shortcut + the brush-family Alt clause.
     assert "(O)" in strip.action_restore.toolTip()
     assert "Alt" in strip.action_restore.toolTip()
@@ -384,7 +387,7 @@ def test_strip_has_restore_action_carrying_toolmode(qtbot, tmp_path) -> None:
 @pytest.mark.gui
 def test_strip_has_ocr_grab_action_carrying_toolmode(qtbot, tmp_path) -> None:
     """The strip exposes action_ocr_grab carrying ToolMode.OCR_GRAB, member of
-    the exclusive group (now EXACTLY eight actions), placed after Crop, with
+    the exclusive group (now EXACTLY nine actions), placed after Crop, with
     the S tooltip and a non-null icon that lives ON the action (D-06)."""
     window = _window(qtbot, tmp_path)
     strip = window.tools_strip
@@ -392,7 +395,7 @@ def test_strip_has_ocr_grab_action_carrying_toolmode(qtbot, tmp_path) -> None:
     assert strip.action_ocr_grab.data() == ToolMode.OCR_GRAB
     assert strip.action_ocr_grab.actionGroup() is strip.tool_group
     assert strip.action_ocr_grab.isCheckable()
-    assert len(strip.tool_group.actions()) == 8
+    assert len(strip.tool_group.actions()) == 9
     # Screen tools last: OCR Grab sits after Crop.
     order = [strip._action_to_tool[a] for a in strip.tool_group.actions()]
     assert order.index(ToolMode.OCR_GRAB) == order.index(ToolMode.CROP) + 1

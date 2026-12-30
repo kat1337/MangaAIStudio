@@ -53,10 +53,12 @@ ERASER_PAINT_COLOR = Qt.GlobalColor.transparent
 MIN_BRUSH_SIZE = 1
 MAX_BRUSH_SIZE = 300
 DEFAULT_BRUSH_SIZE = 40
+# Default Color Brush paint color (quick-261229-veh): white for manga bubbles/margins.
+DEFAULT_BRUSH_COLOR = "#ffffff"
 
 
 class ToolMode(enum.Enum):
-    """The 8 exclusive editing tools (UI-SPEC surface 6, D-11).
+    """The 9 exclusive editing tools (UI-SPEC surface 6, D-11).
 
     Move/Pan is the default (no painting). Brush/Rectangle/Lasso paint mask
     content; Eraser removes it; Crop (the 6th tool, plan 05-07) defines a
@@ -65,10 +67,12 @@ class ToolMode(enum.Enum):
     superseded by D-11). Restore (the 7th tool, quick-260828-l3l) paints the
     Show Original baseline pixels inside the brush radius onto the working
     image — a pixel-level "eraser back to original" for hand-fixing mangled
-    inpaint results; it never touches the mask planes. Differs from
-    MangaCleaner_GPU's stringly-typed "NONE"/"BRUSH"/"RECT"/"LASSO" — we use
-    an enum and treat Eraser as a first-class tool per UI-SPEC (not a Shift
-    toggle alone).
+    inpaint results; it never touches the mask planes. Color Brush (the 9th
+    tool, quick-261229-veh) paints a user-selected solid RGB color directly
+    onto the working image without touching mask planes or running inpainting.
+    Differs from MangaCleaner_GPU's stringly-typed "NONE"/"BRUSH"/"RECT"/"LASSO"
+    — we use an enum and treat Eraser as a first-class tool per UI-SPEC (not a
+    Shift toggle alone).
 
     OCR Grab (the 8th tool, quick-260901-wmn) is a SCREEN-grab OCR tool
     (Poricom-style): it never touches the mask planes, the working image, or
@@ -84,6 +88,7 @@ class ToolMode(enum.Enum):
     LASSO = "lasso"
     ERASER = "eraser"
     RESTORE = "restore"
+    COLOR_BRUSH = "color_brush"
     CROP = "crop"
     OCR_GRAB = "ocr_grab"
 

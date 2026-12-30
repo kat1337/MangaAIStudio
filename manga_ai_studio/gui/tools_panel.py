@@ -28,8 +28,10 @@ reimplemented with a synced ``QSlider``+``QSpinBox`` pair per UI-SPEC surface
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QDoubleSpinBox,
     QFormLayout,
     QFrame,
@@ -42,10 +44,12 @@ from PySide6.QtWidgets import (
 )
 
 from manga_ai_studio.core.mask_editor import (
+    DEFAULT_BRUSH_COLOR,
     DEFAULT_BRUSH_SIZE,
     MAX_BRUSH_SIZE,
     MIN_BRUSH_SIZE,
 )
+from manga_ai_studio.gui.inspector_panel import _ColorSwatchButton
 
 # Dark QSS shared by the two section bodies (the _TOOLS_QSS tokens — bg
 # #2d2d33, border #3a3a42, fg #e8e8ea). The checked-tool accent rule is gone
@@ -89,19 +93,24 @@ QCheckBox::indicator {
 
 
 class BrushBody(QWidget):
-    """The Brush section body: label + slider + spinbox (moved verbatim).
+    """The Brush section body: size slider/spinbox + Color Brush color picker.
 
-    Signal:
+    Signals:
         - ``brush_size_changed(int)`` — emitted when the brush size changes
           (slider or spinbox), exactly once per user change.
+        - ``brush_color_changed(str)`` — emitted when the user picks a new
+          Color Brush hex color (``#rrggbb``), exactly once per real change.
     """
 
     # Emitted when the brush size changes (slider or spinbox).
     brush_size_changed = Signal(int)
+    # Emitted when the Color Brush color changes (#rrggbb).
+    brush_color_changed = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("brush_body")
+        self._brush_color: str = DEFAULT_BRUSH_COLOR
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -133,7 +142,64 @@ class BrushBody(QWidget):
         brush_row.addWidget(self.brush_spinbox)
         lay.addLayout(brush_row)
 
+        # Color Brush color row (quick-261229-veh): swatch + hex readout.
+        color_row = QHBoxLayout()
+        color_row.setSpacing(6)
+        self.color_label = QLabel("Brush color:")
+        self.color_swatch = _ColorSwatchButton(self)
+        self.color_swatch.color = DEFAULT_BRUSH_COLOR
+        self.color_swatch.setToolTip("Choose Color Brush paint color.")
+        self.color_swatch.clicked.connect(self._on_color_swatch_clicked)
+        self.color_hex_label = QLabel(DEFAULT_BRUSH_COLOR)
+        self.color_hex_label.setStyleSheet("color: #9a9aa2;")
+        color_row.addWidget(self.color_label)
+        color_row.addWidget(self.color_swatch)
+        color_row.addWidget(self.color_hex_label)
+        color_row.addStretch(1)
+        lay.addLayout(color_row)
+
         self.setStyleSheet(_BODY_QSS)
+
+    # ---------------------------------------------------------- brush color
+    def _on_color_swatch_clicked(self) -> None:
+        """Open the Qt color picker (opaque RGB, DontUseNativeDialog)."""
+        color = QColorDialog.getColor(
+            QColor(self._brush_color),
+            self,
+            "Select Brush Color",
+            QColorDialog.ColorDialogOption.DontUseNativeDialog,
+        )
+        if color.isValid():
+            self._apply_brush_color(color.name().lower())
+
+    def _apply_brush_color(self, hex_color: str) -> None:
+        """Validate, normalize, update swatch/label, and emit if changed."""
+        qcolor = QColor(hex_color)
+        if not qcolor.isValid():
+            return
+        normalized = qcolor.name().lower()
+        if normalized == self._brush_color:
+            return
+        self._brush_color = normalized
+        self.color_swatch.color = normalized
+        self.color_swatch.update()
+        self.color_hex_label.setText(normalized)
+        self.brush_color_changed.emit(normalized)
+
+    def brush_color(self) -> str:
+        """Return the active Color Brush hex color (lowercase ``#rrggbb``)."""
+        return self._brush_color
+
+    def set_brush_color(self, color: str) -> None:
+        """Signal-silent setter used when seeding persisted color on startup."""
+        qcolor = QColor(color)
+        if not qcolor.isValid():
+            return
+        normalized = qcolor.name().lower()
+        self._brush_color = normalized
+        self.color_swatch.color = normalized
+        self.color_swatch.update()
+        self.color_hex_label.setText(normalized)
 
     # ----------------------------------------------------------- brush size
     def _on_slider_changed(self, value: int) -> None:

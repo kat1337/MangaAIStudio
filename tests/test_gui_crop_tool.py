@@ -219,6 +219,7 @@ def test_crop_is_sixth_exclusive_tool(qtbot) -> None:
         ToolMode.LASSO,
         ToolMode.ERASER,
         ToolMode.RESTORE,  # the 7th tool (quick-260828-l3l), before Crop
+        ToolMode.COLOR_BRUSH,  # the 9th tool (quick-261229-veh), after Restore
         ToolMode.CROP,
         ToolMode.OCR_GRAB,  # the 8th tool (quick-260901-wmn), after Crop
     ]

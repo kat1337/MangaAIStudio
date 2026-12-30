@@ -45,13 +45,13 @@ def _transparent_mask(size: int = 100) -> QImage:
 
 
 @pytest.mark.unit
-def test_tool_mode_has_eight_members() -> None:
-    """ToolMode exposes MOVE/BRUSH/RECTANGLE/LASSO/ERASER/RESTORE/CROP/
-    OCR_GRAB.
+def test_tool_mode_has_nine_members() -> None:
+    """ToolMode exposes MOVE/BRUSH/RECTANGLE/LASSO/ERASER/RESTORE/COLOR_BRUSH/
+    CROP/OCR_GRAB.
 
     Crop is the 6th tool (D-11, plan 05-07); Restore is the 7th
-    (quick-260828-l3l); OCR Grab is the 8th (quick-260901-wmn) — the
-    Phase 3 "no 6th tool" stance is superseded by D-11.
+    (quick-260828-l3l); OCR Grab is the 8th (quick-260901-wmn); Color Brush is
+    the 9th (quick-261229-veh).
     """
     names = {m.name for m in ToolMode}
     assert names == {
@@ -61,6 +61,7 @@ def test_tool_mode_has_eight_members() -> None:
         "LASSO",
         "ERASER",
         "RESTORE",
+        "COLOR_BRUSH",
         "CROP",
         "OCR_GRAB",
     }

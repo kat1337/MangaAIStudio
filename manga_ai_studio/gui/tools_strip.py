@@ -48,6 +48,7 @@ _TOOL_ICONS: dict[ToolMode, str] = {
     ToolMode.LASSO: "lasso",
     ToolMode.ERASER: "eraser",
     ToolMode.RESTORE: "restore",
+    ToolMode.COLOR_BRUSH: "color-brush",
     ToolMode.CROP: "crop",
     ToolMode.OCR_GRAB: "ocr-grab",
 }
@@ -99,7 +100,7 @@ def _icon(name: str) -> QIcon:
 
 
 class ToolsStrip(QToolBar):
-    """Vertical icon-only strip: 8 exclusive tools + divider + Detect/Inpaint."""
+    """Vertical icon-only strip: 9 exclusive tools + divider + Detect/Inpaint."""
 
     # Emitted when the user selects a different tool (the active strip QAction
     # becomes checked). Carries the matching ToolMode.
@@ -168,6 +169,14 @@ class ToolsStrip(QToolBar):
             " inpaint damage; hold Alt to select or move a box.",
             ToolMode.RESTORE,
         )
+        # quick-261229-veh: Color Brush (the 9th tool) — sits after Restore,
+        # before Crop, painting solid RGB directly onto the working page layer.
+        self.action_color_brush = self._make_tool_action(
+            "Color Brush",
+            "Color Brush tool (K) — paints solid color directly onto the"
+            " page; hold Alt to select or move a box.",
+            ToolMode.COLOR_BRUSH,
+        )
         # Crop tooltip per UI-SPEC §Copywriting (inherited Phase 5 copy).
         self.action_crop = self._make_tool_action(
             "Crop",
@@ -193,6 +202,7 @@ class ToolsStrip(QToolBar):
             self.action_lasso: ToolMode.LASSO,
             self.action_eraser: ToolMode.ERASER,
             self.action_restore: ToolMode.RESTORE,
+            self.action_color_brush: ToolMode.COLOR_BRUSH,
             self.action_crop: ToolMode.CROP,
             self.action_ocr_grab: ToolMode.OCR_GRAB,
         }
@@ -204,7 +214,7 @@ class ToolsStrip(QToolBar):
         for act in self._action_to_tool:
             act.toggled.connect(self._on_action_toggled)
 
-        # ---- Buttons: 8 checkable tool buttons (icon-only, D-06) ----
+        # ---- Buttons: 9 checkable tool buttons (icon-only, D-06) ----
         # The icons live on the strip-owned actions (see _make_tool_action);
         # the buttons inherit them via setDefaultAction.
         for action in (
@@ -214,6 +224,7 @@ class ToolsStrip(QToolBar):
             self.action_lasso,
             self.action_eraser,
             self.action_restore,
+            self.action_color_brush,
             self.action_crop,
             self.action_ocr_grab,
         ):
