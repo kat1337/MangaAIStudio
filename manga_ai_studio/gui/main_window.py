@@ -4759,6 +4759,8 @@ class MainWindow(QMainWindow):
         accepted convenience data).
         """
         raw = self._settings().value("recentProjects", []) or []
+        if isinstance(raw, str):
+            raw = [raw]
         out: list[Path] = []
         for entry in raw:
             try:
@@ -4782,14 +4784,49 @@ class MainWindow(QMainWindow):
         self._settings().remove("recentProjects")
         self._refresh_recent_projects_menu()
 
+    @staticmethod
+    def _recent_project_base_name(project_dir: Path) -> str:
+        """Display name for a Recent Projects entry.
+
+        Reads ``manifest.json["name"]`` (already persisted by ``save_project`` /
+        ``import_masks``) so projects stored in default ``_mas_project/``
+        folders show their real chapter/project name instead of
+        ``_mas_project``. Never raises — falls back to the album folder name
+        (parent of ``_mas_project``) or ``project_dir.name`` when unreadable.
+        """
+        try:
+            data = project_io.load_project(project_dir / "manifest.json")
+            name = data["name"].strip()
+            if name and name != "_mas_project":
+                return name
+        except (project_io.ProjectFormatError, OSError):
+            pass
+        if project_dir.name == "_mas_project" and project_dir.parent.name:
+            return project_dir.parent.name
+        return project_dir.name
+
+    @staticmethod
+    def _recent_project_disambiguator(project_dir: Path, base_name: str) -> str:
+        """Short distinguishing folder hint when two recent projects share a name."""
+        if project_dir.name != "_mas_project" and project_dir.name != base_name:
+            return project_dir.name
+        if project_dir.name == "_mas_project":
+            if project_dir.parent.name and project_dir.parent.name != base_name:
+                return project_dir.parent.name
+            if project_dir.parent.parent.name:
+                return project_dir.parent.parent.name
+            return str(project_dir.parent)
+        return project_dir.parent.name or str(project_dir)
+
     def _refresh_recent_projects_menu(self) -> None:
         """Rebuild the Recent Projects submenu (UI-SPEC surface 21).
 
         Empty list → the disabled "No recent projects yet." item; otherwise
-        "Project — {folder-name}" entries with the full path in the tooltip,
-        capped at 8, plus the always-present Clear Menu action. Entries are
-        flagged with the ``recent_project`` property so
-        ``_refresh_action_states`` can gate them during async ops.
+        "Project — {project-name}" entries (sourced from ``manifest.json``
+        with parent-folder fallback and duplicate disambiguation) with the
+        full path in the tooltip, capped at 8, plus the always-present Clear
+        Menu action. Entries are flagged with the ``recent_project`` property
+        so ``_refresh_action_states`` can gate them during async ops.
         """
         self.recent_projects_menu.clear()
         recents = self._recent_projects()
@@ -4798,8 +4835,19 @@ class MainWindow(QMainWindow):
             placeholder.setEnabled(False)
             self.recent_projects_menu.addAction(placeholder)
         else:
-            for proj in recents:
-                act = QAction(f"Project \u2014 {proj.name}", self)
+            base_names = [self._recent_project_base_name(p) for p in recents]
+            counts: dict[str, int] = {}
+            for name in base_names:
+                counts[name] = counts.get(name, 0) + 1
+            for proj, base_name in zip(recents, base_names):
+                label = base_name
+                if counts[base_name] > 1:
+                    hint = self._recent_project_disambiguator(proj, base_name)
+                    if hint:
+                        label = f"{base_name} ({hint})"
+                # Escape '&' so Qt does not turn literal ampersands in titles
+                # into menu mnemonics.
+                act = QAction(f"Project \u2014 {label.replace('&', '&&')}", self)
                 act.setToolTip(str(proj))
                 act.setProperty("recent_project", True)
                 act.triggered.connect(self._make_recent_project_opener(proj))

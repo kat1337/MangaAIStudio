@@ -713,9 +713,9 @@ def test_unsaved_changes_prompt_save_discard_cancel(qtbot, tmp_path, monkeypatch
 
 @pytest.mark.gui
 def test_recent_projects_menu(qtbot, tmp_path, monkeypatch) -> None:
-    """Recent Projects: 'Project — {folder-name}' entries with full-path
-    tooltips, capped at 8 across 9 saves, Clear Menu empties it, and a fresh
-    QSettings shows the disabled 'No recent projects yet.' empty item."""
+    """Recent Projects: 'Project — {manifest-name}' entries (disambiguated when
+    names collide) with full-path tooltips, capped at 8 across 9 saves, Clear
+    Menu empties it, and a fresh QSettings shows the disabled empty item."""
     chapter = tmp_path / "chapter"
     window = _make_window(qtbot, tmp_path, folder=chapter)
     _isolate_settings(window, tmp_path, monkeypatch)
@@ -734,7 +734,8 @@ def test_recent_projects_menu(qtbot, tmp_path, monkeypatch) -> None:
     assert [a.text() for a in entry_actions()] == []
 
     # 9 saves to 9 different dirs -> capped at 8, newest first. The isolated
-    # settings store must persist across saves (no re-isolation).
+    # settings store must persist across saves (no re-isolation). All 9 share
+    # manifest name "chapter", so each is disambiguated with its folder name.
     for i in range(9):
         _dirty(window)
         _save_as(
@@ -746,9 +747,9 @@ def test_recent_projects_menu(qtbot, tmp_path, monkeypatch) -> None:
         )
     entries = entry_actions()
     assert len(entries) == 8
-    assert entries[0].text() == "Project \u2014 chapter8.mas-project"
+    assert entries[0].text() == "Project \u2014 chapter (chapter8.mas-project)"
     assert entries[0].toolTip() == str(tmp_path / "chapter8.mas-project")
-    assert entries[-1].text() == "Project \u2014 chapter1.mas-project"
+    assert entries[-1].text() == "Project \u2014 chapter (chapter1.mas-project)"
     # chapter0 dropped off (oldest).
     assert all("chapter0" not in e.toolTip() for e in entries)
 
@@ -760,6 +761,54 @@ def test_recent_projects_menu(qtbot, tmp_path, monkeypatch) -> None:
         a.text() == "No recent projects yet." and not a.isEnabled()
         for a in window.recent_projects_menu.actions()
     )
+
+
+@pytest.mark.gui
+def test_recent_projects_menu_uses_manifest_name_for_mas_project_dirs(
+    qtbot, tmp_path, monkeypatch
+) -> None:
+    """Default ``_mas_project`` folders display their manifest ``name`` (never
+    ``_mas_project``), disambiguate duplicate names by series/parent folder,
+    and fall back to the album folder name if the manifest is unreadable."""
+    window = _make_window(qtbot, tmp_path)
+    _isolate_settings(window, tmp_path, monkeypatch)
+
+    def _seed_project(proj_dir: Path, name: str) -> None:
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        project_io.save_project(
+            proj_dir, name, [("page_01", {"meta.json": b"{}"})]
+        )
+
+    p_unique = tmp_path / "MangaA" / "Chapter 05" / "_mas_project"
+    p_dup_a = tmp_path / "SeriesA" / "Ch01" / "_mas_project"
+    p_dup_b = tmp_path / "SeriesB" / "Ch01" / "_mas_project"
+    p_amp = tmp_path / "MangaC" / "Spice & Wolf" / "_mas_project"
+    p_corrupt = tmp_path / "MangaD" / "Broken Chapter" / "_mas_project"
+
+    _seed_project(p_unique, "Chapter 05")
+    _seed_project(p_dup_a, "Ch01")
+    _seed_project(p_dup_b, "Ch01")
+    _seed_project(p_amp, "Spice & Wolf")
+    p_corrupt.mkdir(parents=True, exist_ok=True)
+    (p_corrupt / "manifest.json").write_text("{bad json", encoding="utf-8")
+
+    for p in (p_corrupt, p_amp, p_dup_b, p_dup_a, p_unique):
+        window._add_recent_project(p)
+
+    entries = [
+        act
+        for act in window.recent_projects_menu.actions()
+        if act.property("recent_project")
+    ]
+    assert [a.text() for a in entries] == [
+        "Project \u2014 Chapter 05",
+        "Project \u2014 Ch01 (SeriesA)",
+        "Project \u2014 Ch01 (SeriesB)",
+        "Project \u2014 Spice && Wolf",
+        "Project \u2014 Broken Chapter",
+    ]
+    assert all("_mas_project" not in a.text() for a in entries)
+    assert entries[0].toolTip() == str(p_unique)
 
 
 # ===========================================================================
