@@ -5239,6 +5239,7 @@ def test_cursor_hidden_for_move_and_crop_visible_for_paint_tools(qtbot) -> None:
         ToolMode.LASSO,
         ToolMode.ERASER,
         ToolMode.RESTORE,  # the 7th tool (quick-260828-l3l) shows the circle
+        ToolMode.COLOR_BRUSH,  # the 9th tool (quick-261229-veh) shows the circle
     }
     for tool in ToolMode:
         canvas.set_tool(tool)

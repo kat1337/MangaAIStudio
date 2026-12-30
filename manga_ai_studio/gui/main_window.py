@@ -42,6 +42,7 @@ from PIL import Image
 from PySide6.QtCore import QPoint, QRect, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
+    QColor,
     QGuiApplication,
     QImage,
     QKeySequence,
@@ -84,6 +85,7 @@ from manga_ai_studio.core.detection_boxes import (
 from manga_ai_studio.core.history_manager import HistoryManager
 from manga_ai_studio.core.image_file import ImageFile
 from manga_ai_studio.core.mask_editor import (
+    DEFAULT_BRUSH_COLOR,
     DEFAULT_BRUSH_SIZE,
     ToolMode,
     mask_to_numpy_binary,
@@ -1496,6 +1498,19 @@ class MainWindow(QMainWindow):
             lambda: self.set_active_tool(ToolMode.RESTORE)
         )
 
+        # The 9th tool (quick-261229-veh): Color Brush — solid RGB painting
+        # directly onto the working page layer (shortcut K, page-open gated).
+        self.action_tool_color_brush = QAction("Color Brush", self)
+        self.action_tool_color_brush.setCheckable(True)
+        self.action_tool_color_brush.setData(ToolMode.COLOR_BRUSH)
+        self.action_tool_color_brush.setToolTip(
+            "Color Brush tool (K) — paints solid color directly onto the"
+            " page; hold Alt to select or move a box."
+        )
+        self.action_tool_color_brush.triggered.connect(
+            lambda: self.set_active_tool(ToolMode.COLOR_BRUSH)
+        )
+
         # The 8th tool (quick-260901-wmn): OCR Grab — same wiring as the other
         # tool actions (setData(ToolMode) + set_active_tool via lambda; the
         # strip button mirrors this standalone checkable action, and
@@ -1614,6 +1629,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self.action_tool_lasso)
         tools_menu.addAction(self.action_tool_eraser)
         tools_menu.addAction(self.action_tool_restore)
+        tools_menu.addAction(self.action_tool_color_brush)
         tools_menu.addAction(self.action_tool_crop)
         # quick-260901-wmn: OCR Grab (the 8th tool) — last entry, after Crop.
         tools_menu.addAction(self.action_tool_ocr_grab)
@@ -1836,6 +1852,7 @@ class MainWindow(QMainWindow):
             self.action_tool_lasso,
             self.action_tool_eraser,
             self.action_tool_restore,
+            self.action_tool_color_brush,
             self.action_tool_crop,
         ):
             act.setEnabled(page_open)
@@ -1854,6 +1871,7 @@ class MainWindow(QMainWindow):
             self.tools_strip.action_lasso,
             self.tools_strip.action_eraser,
             self.tools_strip.action_restore,
+            self.tools_strip.action_color_brush,
             self.tools_strip.action_crop,
         ):
             act.setEnabled(page_open)
@@ -2611,6 +2629,41 @@ class MainWindow(QMainWindow):
                 self.image_files[idx].current_image = composite
 
         self._set_session_dirty()
+
+        if self.history is not None:
+            self.history.push_image_action(x, y, pre_patch)
+
+    # ------------------------------------------------- color brush (quick-261229-veh)
+    def _on_brush_color_changed(self, hex_color: str) -> None:
+        """BrushBody.brush_color_changed -> sync canvas + persist in QSettings."""
+        self.canvas.set_brush_color(hex_color)
+        self._settings().setValue("colorBrushColor", hex_color)
+
+    def _on_color_brush_committed(self, payload) -> None:
+        """canvas.color_brush_committed -> per-stroke write-back (D-14 safe).
+
+        Mirrors ``_on_restore_committed`` and refreshes action states so
+        ``Show Original`` (P) enables immediately after painting on a fresh page.
+        """
+        x = int(payload["x"])
+        y = int(payload["y"])
+        w = int(payload["w"])
+        h = int(payload["h"])
+        pre_patch = payload["pre_patch"]
+
+        composite = self.canvas.get_image_numpy()
+        if composite is None:
+            return
+        self.canvas.set_image_from_numpy(composite, bbox=(x, y, w, h))
+
+        idx = self._current_page_index()
+        if idx is not None and 0 <= idx < len(self.image_files):
+            composite = self.canvas.get_image_numpy()
+            if composite is not None:
+                self.image_files[idx].current_image = composite
+
+        self._set_session_dirty()
+        self._refresh_action_states()
 
         if self.history is not None:
             self.history.push_image_action(x, y, pre_patch)
@@ -4804,6 +4857,7 @@ class MainWindow(QMainWindow):
           part of the same flow).
         """
         self.brush_body.brush_size_changed.connect(self.canvas.set_brush_size)
+        self.brush_body.brush_color_changed.connect(self._on_brush_color_changed)
         # Plan 05-07: the canvas Crop tool's Enter-apply signal funnels into
         # the shared crop apply path (_apply_crop -> _apply_geometry_op).
         self.canvas.crop_committed.connect(self._on_crop_committed)
@@ -4811,8 +4865,19 @@ class MainWindow(QMainWindow):
         # per-stroke write-back (bbox display refresh -> current_image sync ->
         # session dirty -> history push — the _on_inpaint_finished order).
         self.canvas.restore_committed.connect(self._on_restore_committed)
-        # Default brush size so the canvas and panel agree on startup.
+        # quick-261229-veh: Color Brush stroke commit + persisted QSettings color.
+        self.canvas.color_brush_committed.connect(self._on_color_brush_committed)
+        # Default brush size + persisted brush color so canvas and panel agree.
         self.canvas.set_brush_size(DEFAULT_BRUSH_SIZE)
+        raw_color = self._settings().value("colorBrushColor", DEFAULT_BRUSH_COLOR)
+        parsed_color = QColor(str(raw_color)) if raw_color else QColor()
+        initial_color = (
+            parsed_color.name().lower()
+            if parsed_color.isValid()
+            else DEFAULT_BRUSH_COLOR
+        )
+        self.brush_body.set_brush_color(initial_color)
+        self.canvas.set_brush_color(initial_color)
 
         # Re-evaluate action states whenever the mask changes (plan 05: the
         # Inpaint (C) action gates on has_mask(), so it must refresh after each
@@ -4826,6 +4891,7 @@ class MainWindow(QMainWindow):
         # G = Crop, the 6th tool (D-11, plan 05-07; free letter per the
         # UI-SPEC shortcut audit). O = Restore, the 7th tool
         # (quick-260828-l3l; O = Original — free letter per the same audit).
+        # K = Color Brush, the 9th tool (quick-261229-veh).
         # S = OCR Grab, the 8th tool (quick-260901-wmn; S = Screen — free
         # letter per the same audit).
         for key, tool in (
@@ -4835,6 +4901,7 @@ class MainWindow(QMainWindow):
             ("L", ToolMode.LASSO),
             ("E", ToolMode.ERASER),
             ("O", ToolMode.RESTORE),
+            ("K", ToolMode.COLOR_BRUSH),
             ("G", ToolMode.CROP),
             ("S", ToolMode.OCR_GRAB),
         ):
@@ -6354,6 +6421,7 @@ class MainWindow(QMainWindow):
             self.action_tool_lasso,
             self.action_tool_eraser,
             self.action_tool_restore,
+            self.action_tool_color_brush,
             self.action_tool_crop,
             self.action_tool_ocr_grab,
         ):

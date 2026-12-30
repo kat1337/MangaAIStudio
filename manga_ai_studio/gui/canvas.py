@@ -65,6 +65,7 @@ from PySide6.QtWidgets import (
 from manga_ai_studio.core.box_model import DETECTED, USER, PageBox
 from panelcleaner.structures import Box
 from manga_ai_studio.core.mask_editor import (
+    DEFAULT_BRUSH_COLOR,
     DEFAULT_BRUSH_SIZE,
     MASK_PAINT_COLOR,
     ToolMode,
@@ -114,6 +115,7 @@ PAINT_TOOLS = frozenset(
         ToolMode.LASSO,
         ToolMode.ERASER,
         ToolMode.RESTORE,
+        ToolMode.COLOR_BRUSH,
     }
 )
 
@@ -265,6 +267,10 @@ class EditorCanvas(QGraphicsView):
     # Ctrl+Z reverts the whole stroke via the existing bbox-patch image
     # stack with zero new history code.
     restore_committed = Signal(object)
+    # quick-261229-veh: emitted ONCE per completed Color Brush stroke (mouse
+    # release), carrying the same detached bbox-patch payload schema as
+    # restore_committed: {"x", "y", "w", "h", "pre_patch"}.
+    color_brush_committed = Signal(object)
     # quick-260907-m4u: emitted when the user Ctrl+clicks a bubble under the
     # Move tool. Carries the box's DETECTED (OCR-recognized) text — possibly
     # empty; the receiver (MainWindow) decides the empty feedback ("No text
@@ -528,6 +534,22 @@ class EditorCanvas(QGraphicsView):
         # refreshes QPainter-draw only the stamped bbox into it. None
         # outside a stroke.
         self._restore_display_pixmap: QPixmap | None = None
+        # quick-261229-veh Color Brush state — solid RGB painting directly onto
+        # the working composite image layer (no mask planes). Mirrors the
+        # _restore_* per-stroke slots.
+        self.brush_color: QColor = QColor(DEFAULT_BRUSH_COLOR)
+        self._color_brush_rgb: np.ndarray = np.array(
+            [
+                self.brush_color.red(),
+                self.brush_color.green(),
+                self.brush_color.blue(),
+            ],
+            dtype=np.uint8,
+        )
+        self._color_brush_pre: np.ndarray | None = None
+        self._color_brush_work: np.ndarray | None = None
+        self._color_brush_bbox: list[int] | None = None
+        self._color_brush_display_pixmap: QPixmap | None = None
         # Cursor follows the pointer even without a held button.
         self.setMouseTracking(True)
         self._update_cursor_visuals()
@@ -1381,6 +1403,22 @@ class EditorCanvas(QGraphicsView):
         self.brush_size = clamp_brush_size(size)
         self._update_cursor_visuals()
 
+    def set_brush_color(self, color: str | QColor) -> None:
+        """Set the active Color Brush solid RGB color and refresh the cursor."""
+        qcolor = QColor(color) if isinstance(color, str) else color
+        if not isinstance(qcolor, QColor) or not qcolor.isValid():
+            return
+        self.brush_color = QColor(qcolor.red(), qcolor.green(), qcolor.blue())
+        self._color_brush_rgb = np.array(
+            [
+                self.brush_color.red(),
+                self.brush_color.green(),
+                self.brush_color.blue(),
+            ],
+            dtype=np.uint8,
+        )
+        self._update_cursor_visuals()
+
     def _effective_eraser(self) -> bool:
         """True iff the next stroke should erase.
 
@@ -1418,6 +1456,16 @@ class EditorCanvas(QGraphicsView):
         if self.current_tool == ToolMode.RESTORE:
             pen = QPen(QColor(95, 208, 104, 200), 1)
             brush = QBrush(QColor(95, 208, 104, 60))
+        elif self.current_tool == ToolMode.COLOR_BRUSH:
+            r_c = self.brush_color.red()
+            g_c = self.brush_color.green()
+            b_c = self.brush_color.blue()
+            lum = 0.299 * r_c + 0.587 * g_c + 0.114 * b_c
+            if lum > 200:
+                pen = QPen(QColor(45, 45, 51, 220), 1)
+            else:
+                pen = QPen(QColor(r_c, g_c, b_c, 220), 1)
+            brush = QBrush(QColor(r_c, g_c, b_c, 80))
         elif self._effective_eraser():
             pen = QPen(QColor(0, 212, 255, 200), 1)
             brush = QBrush(QColor(0, 212, 255, 60))
@@ -1998,6 +2046,24 @@ class EditorCanvas(QGraphicsView):
             self._restore_stamp(start)
             self._refresh_restore_display()
             return
+        # --- quick-261229-veh: COLOR_BRUSH press gate + stroke bootstrap.
+        # Solid RGB painting directly onto the working image (no mask planes).
+        if self.current_tool == ToolMode.COLOR_BRUSH:
+            if not self._color_brush_gate_ok():
+                return
+            self._is_painting = True
+            start = self._scene_pos(event)
+            self._start_pt = start
+            self._last_pt = start
+            self._color_brush_pre = self.get_image_numpy()
+            if self._color_brush_pre is None:
+                self._is_painting = False
+                return
+            self._color_brush_work = self._color_brush_pre.copy()
+            self._color_brush_bbox = None
+            self._color_brush_stamp(start)
+            self._refresh_color_brush_display()
+            return
         self._is_painting = True
         start = self._scene_pos(event)
         self._start_pt = start
@@ -2176,6 +2242,123 @@ class EditorCanvas(QGraphicsView):
             }
         )
 
+    def _color_brush_gate_ok(self) -> bool:
+        """Return True iff a Color Brush stroke may start (quick-261229-veh).
+
+        Suppressed during Show Original (P) preview or when no page is loaded.
+        Unlike Restore, does NOT require ``_original_image_numpy`` so fresh
+        (never-inpainted) pages can be painted directly.
+        """
+        if self._showing_original:
+            return False
+        pix = self.image_item.pixmap()
+        return not pix.isNull()
+
+    def _color_brush_stamp(self, curr: QPointF) -> list[int] | None:
+        """Stamp a solid RGB disc of radius ``brush_size / 2`` at ``curr``."""
+        work = self._color_brush_work
+        if work is None:
+            return None
+        h, w = work.shape[:2]
+        cx = int(round(curr.x()))
+        cy = int(round(curr.y()))
+        r = self.brush_size / 2.0
+        x0 = max(0, int(math.floor(cx - r)))
+        y0 = max(0, int(math.floor(cy - r)))
+        x1 = min(w, int(math.ceil(cx + r)) + 1)
+        y1 = min(h, int(math.ceil(cy + r)) + 1)
+        if x0 >= x1 or y0 >= y1:
+            return None
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        disc = (xx - cx) ** 2 + (yy - cy) ** 2 <= r * r
+        region = work[y0:y1, x0:x1]
+        region[disc] = self._color_brush_rgb
+        if self._color_brush_bbox is None:
+            self._color_brush_bbox = [x0, y0, x1, y1]
+        else:
+            acc = self._color_brush_bbox
+            acc[0] = min(acc[0], x0)
+            acc[1] = min(acc[1], y0)
+            acc[2] = max(acc[2], x1)
+            acc[3] = max(acc[3], y1)
+        return [x0, y0, x1, y1]
+
+    def _refresh_color_brush_display(self) -> None:
+        """Full-frame rebuild of the Color Brush display pixmap (stroke boundary)."""
+        arr = self._color_brush_work
+        if arr is None:
+            return
+        h, w = arr.shape[:2]
+        qimg = QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888)
+        qimg = qimg.copy()
+        pix = QPixmap.fromImage(qimg)
+        self._color_brush_display_pixmap = pix
+        self.image_item.setPixmap(pix)
+
+    def _refresh_color_brush_display_bbox(
+        self, rect: list[int] | tuple[int, int, int, int] | None
+    ) -> None:
+        """Bbox-only display refresh during a Color Brush stroke."""
+        if (
+            self._color_brush_display_pixmap is None
+            or self._color_brush_work is None
+        ):
+            self._refresh_color_brush_display()
+            return
+        if rect is None:
+            return
+        arr = self._color_brush_work
+        h, w = arr.shape[:2]
+        x0 = max(0, int(rect[0]))
+        y0 = max(0, int(rect[1]))
+        x1 = min(w, int(rect[2]))
+        y1 = min(h, int(rect[3]))
+        if x0 >= x1 or y0 >= y1:
+            return
+        region = np.ascontiguousarray(arr[y0:y1, x0:x1])
+        rh, rw = region.shape[:2]
+        qimg = QImage(region.data, rw, rh, rw * 3, QImage.Format.Format_RGB888)
+        painter = QPainter(self._color_brush_display_pixmap)
+        painter.drawImage(QPoint(x0, y0), qimg)
+        painter.end()
+        self.image_item.setPixmap(self._color_brush_display_pixmap)
+        self.image_item.update()
+
+    def _finish_color_brush_stroke(self) -> None:
+        """Finalize a Color Brush stroke: display, baseline guard, one emission.
+
+        On a fresh (never-inpainted) page where ``_original_image_numpy`` is
+        still ``None``, captures the true pre-stroke snapshot ``pre.copy()``
+        before emitting ``color_brush_committed`` so ``Show Original`` (P) and
+        ``Restore`` (O) reference the unpainted original; on an already-
+        inpainted page, ``_original_image_numpy`` is left untouched (D-14).
+        """
+        pre = self._color_brush_pre
+        acc = self._color_brush_bbox
+        self._refresh_color_brush_display()
+        self._color_brush_pre = None
+        self._color_brush_work = None
+        self._color_brush_bbox = None
+        self._color_brush_display_pixmap = None
+        if pre is None or acc is None:
+            return
+        if self._original_image_numpy is None:
+            self._original_image_numpy = pre.copy()
+        h, w = pre.shape[:2]
+        x0 = max(0, min(int(acc[0]), w - 1))
+        y0 = max(0, min(int(acc[1]), h - 1))
+        bw = max(1, min(int(acc[2]), w) - x0)
+        bh = max(1, min(int(acc[3]), h) - y0)
+        self.color_brush_committed.emit(
+            {
+                "x": int(x0),
+                "y": int(y0),
+                "w": int(bw),
+                "h": int(bh),
+                "pre_patch": pre[y0 : y0 + bh, x0 : x0 + bw].copy(),
+            }
+        )
+
     def _advance_paint(self, curr: QPointF) -> None:
         """Advance the in-progress stroke/preview (called on mouseMove)."""
         # --- quick-260828-l3l: RESTORE advance — interpolate along the
@@ -2211,6 +2394,35 @@ class EditorCanvas(QGraphicsView):
             # mid-stroke display gaps between interpolated discs.
             self._refresh_restore_display_bbox(move_rect)
             return
+        # --- quick-261229-veh: COLOR_BRUSH advance — same interpolation +
+        # bbox-only display refresh as RESTORE.
+        if self.current_tool == ToolMode.COLOR_BRUSH:
+            move_rect_cb: list[int] | None = None
+            last = self._last_pt
+            dx = curr.x() - last.x()
+            dy = curr.y() - last.y()
+            dist = math.hypot(dx, dy)
+            if dist <= 0.0:
+                move_rect_cb = _union_stroke_rect(
+                    move_rect_cb, self._color_brush_stamp(curr)
+                )
+            else:
+                step = max(1.0, self.brush_size / 4.0)
+                n_steps = max(1, int(dist / step))
+                for i in range(1, n_steps + 1):
+                    t = min(1.0, (i * step) / dist)
+                    move_rect_cb = _union_stroke_rect(
+                        move_rect_cb,
+                        self._color_brush_stamp(
+                            QPointF(last.x() + dx * t, last.y() + dy * t)
+                        ),
+                    )
+                move_rect_cb = _union_stroke_rect(
+                    move_rect_cb, self._color_brush_stamp(curr)
+                )
+            self._last_pt = curr
+            self._refresh_color_brush_display_bbox(move_rect_cb)
+            return
         eraser = self._effective_eraser()
         if self.current_tool in (ToolMode.BRUSH, ToolMode.ERASER):
             paint_mask_stroke(self._mask, self._last_pt, curr, self.brush_size, eraser)
@@ -2235,6 +2447,13 @@ class EditorCanvas(QGraphicsView):
         if self.current_tool == ToolMode.RESTORE:
             self._is_painting = False
             self._finish_restore_stroke()
+            return
+        # --- quick-261229-veh: COLOR_BRUSH release — finalize display, capture
+        # baseline if fresh page, emit color_brush_committed ONCE, never touch
+        # mask planes or emit mask_modified.
+        if self.current_tool == ToolMode.COLOR_BRUSH:
+            self._is_painting = False
+            self._finish_color_brush_stroke()
             return
         curr = self._scene_pos(event)
         eraser = self._effective_eraser()
