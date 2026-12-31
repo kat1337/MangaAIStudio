@@ -99,19 +99,21 @@ def test_edit_section_is_fourth_in_workflow_order(qtbot, tmp_path) -> None:
 
 
 @pytest.mark.gui
-def test_edit_body_is_two_column_grid_of_eight_text_buttons(qtbot, tmp_path) -> None:
-    """The Edit body lays out EXACTLY EIGHT QToolButtons in a 2-column grid,
+def test_edit_body_is_two_column_grid_of_nine_text_buttons(qtbot, tmp_path) -> None:
+    """The Edit body lays out EXACTLY NINE QToolButtons in a 2-column grid,
     each rendered text-only (labels come from the actions).
 
     quick-260927-gde: the Denoise… tool joined as the 7th button (D-08 order
     keeps dialogs first; Denoise… trails the rotates).
     quick-260927-wl2: honest contract update — the Sharpen… tool joins as the
-    8th button, trailing Denoise…."""
+    8th button, trailing Denoise….
+    quick-261231-0b8: honest contract update — Send to AIS joins as the 9th
+    button, trailing Sharpen…."""
     window = _window(qtbot, tmp_path)
 
     body = _edit_section(window).body
     buttons = _edit_buttons(window)
-    assert len(buttons) == 8, f"expected 8 buttons, found {len(buttons)}"
+    assert len(buttons) == 9, f"expected 9 buttons, found {len(buttons)}"
 
     grids = body.findChildren(QGridLayout)
     assert len(grids) == 1, "the Edit body should own exactly one QGridLayout"
@@ -125,10 +127,9 @@ def test_edit_body_is_two_column_grid_of_eight_text_buttons(qtbot, tmp_path) -> 
         row, col, _, _ = grid.getItemPosition(idx)
         rows.add(row)
         cols.add(col)
-    # 2-column grid: 8 buttons pack into rows 0..3 (i // 2 -> 4 full rows;
-    # a 5th row would require a 9th button).
+    # 2-column grid: 9 buttons pack into rows 0..4.
     assert cols == {0, 1}
-    assert rows == {0, 1, 2, 3}
+    assert rows == {0, 1, 2, 3, 4}
     for btn in buttons:
         assert btn.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonTextOnly
 
@@ -152,6 +153,7 @@ def test_buttons_default_action_identity(qtbot, tmp_path) -> None:
         window.action_rotate_180,
         window.action_denoise,
         window.action_sharpen,
+        window.action_send_to_ais,
     ]
     bound = [btn.defaultAction() for btn in _edit_buttons(window)]
     assert bound == expected
@@ -355,20 +357,21 @@ def test_slimmed_actions_carry_no_shortcuts(qtbot, tmp_path) -> None:
 
 
 @pytest.mark.gui
-def test_all_eight_buttons_start_disabled_then_follow_gating(
+def test_all_nine_buttons_start_disabled_then_follow_gating(
     qtbot, tmp_path
 ) -> None:
-    """With no page open all eight default-action buttons are disabled;
+    """With no page open all nine default-action buttons are disabled;
     after a page load (and _refresh_action_states) they enable — gating is
     inherited, no button-side mirror code exists.
 
     quick-260927-gde: the Denoise… button's gating parity rides the SAME
     ``page_open and not self._op_running`` loop as Curves/Resize (D-3).
     quick-260927-wl2: honest update — eight buttons now; the ``_op_running``
-    gating probe lives on the Sharpen… button (the newest sibling)."""
+    gating probe lives on the Sharpen… button (the newest sibling).
+    quick-261231-0b8: honest update — nine buttons now (Send to AIS)."""
     window = _window(qtbot, tmp_path)
     buttons = _edit_buttons(window)
-    assert len(buttons) == 8
+    assert len(buttons) == 9
 
     for btn in buttons:
         assert not btn.isEnabled(), f"{btn.text()} should start disabled"

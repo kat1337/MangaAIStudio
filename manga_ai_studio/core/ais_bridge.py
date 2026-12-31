@@ -175,6 +175,17 @@ class AisBridgeServer:
                 def _check_token(self) -> bool:
                     provided = self.headers.get("X-Bridge-Token") or ""
                     if not provided or not hmac.compare_digest(provided, bridge.token):
+                        # Drain unread request body on Windows loopback so closing
+                        # the socket does not emit TCP RST (WinError 10053) before
+                        # the client reads the 401 response.
+                        length_hdr = self.headers.get("Content-Length") or ""
+                        if length_hdr.isdigit():
+                            to_drain = int(length_hdr)
+                            if 0 < to_drain <= MAX_BRIDGE_POST_BYTES:
+                                try:
+                                    self.rfile.read(to_drain)
+                                except Exception:
+                                    pass
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid or missing X-Bridge-Token."})
                         return False
                     return True

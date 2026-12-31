@@ -10695,9 +10695,10 @@ class MainWindow(QMainWindow):
                 self.image_files[match_idx].current_image = composite
 
             self._set_session_dirty()
-            self._refresh_action_states()
             if self.history is not None:
                 self.history.push_image_action(x, y, pre_patch)
+            self._update_undo_redo_actions()
+            self._refresh_action_states()
 
             self.raise_()
             self.activateWindow()
