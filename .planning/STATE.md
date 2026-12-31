@@ -3,10 +3,10 @@ gsd_state_version: "1.0"
 milestone: v1.2
 status: Awaiting next milestone
 stopped_at: Completed quick task 260917-x3j — reusable SFX/text stamp library (global + per-project, drag-onto-page)
-last_updated: "2026-12-28T23:39:10.000Z"
-last_activity: 2026-12-28
-last_activity_desc: "Fast-task investigation: HF mayocream/lama-manga checked as candidate 2nd inpainting model + toggle — found to be the SAME weights as anime-manga-big-lama.pt (prefix-strip-only safetensors repackaging, FP32 preserved); toggle skipped — identical outputs, zero quality delta"
-state_head: feac950b33bbf0ddadb22f8fef995b679bd5a58c
+last_updated: "2026-12-31T05:35:00.000Z"
+last_activity: 2026-12-31
+last_activity_desc: "Quick task 261231-0b8: bidirectional localhost HTTP image bridge + coordinated VRAM/RAM unloading between MAS and AIS"
+state_head: 20e9651
 milestone_name: Masker & Selective Inpaint + UI Rework
 current_phase: 9
 current_phase_name: UI Rework
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-08-19)
 Phase: Milestone v1.2 complete
 Plan: —
 Status: Awaiting next milestone
-Last activity: 2026-12-28 - Fast-task investigation: HF mayocream/lama-manga = same weights as anime-manga-big-lama.pt (safetensors repackaging); model toggle skipped — identical outputs
+Last activity: 2026-12-31 - Quick task 261231-0b8: bidirectional localhost HTTP image bridge + coordinated VRAM/RAM unloading between MAS and AIS
 
 ## Performance Metrics
 
@@ -424,6 +424,7 @@ None yet.
 | 261202-uvy | Standalone FLUX.3 Image Klein (`AD-Q4_K` via `stable-diffusion.cpp` CUDA 12) manga-cleaning CLI + zero-dependency IOPaint-style brush-mask web UI in `C:/Src/flux3-klein-smoke/` (`setup.py`, `clean_core.py`, `clean_ui.py`, `start_ui.bat`, `smoke_test.py`, `README.md`): verified live on RTX 4070 Laptop 8 GB (speech bubble & SFX-over-screentone cleans, ~40s @ 8 steps, 6.53–6.64 GiB peak VRAM via auto `--max-vram` segmentation; `highlight` mask-hint best; bit-exact outside mask; zero MAS repo source changes) | 2026-12-02 | — (external) | — | [261202-uvy-set-up-standalone-flux-2-klein-flux-3-kl](./quick/261202-uvy-set-up-standalone-flux-2-klein-flux-3-kl/) |
 | 48 | HF `mayocream/lama-manga` investigated as candidate 2nd inpainting model + toggle vs classic: SAME weights as `anime-manga-big-lama.pt` — HF repo's own config.json declares `source_checkpoint` = our exact `INPAINTING_URL` (model_downloader.py:21); conversion strips only the TorchScript `model.generator.` prefix, FP32 tensors preserved (989 tensors, ~204 MB safetensors). Loading it would require vendoring LaMa's FFC generator architecture (SimpleLama is `torch.jit.load`-only, cannot read safetensors) + new adapter/download path — significant work for zero quality delta. Decision: SKIPPED (user choice); classic model stays the only inpainting model | 2026-12-28 | — (docs-only) | — | — |
 | 261229-veh | Plain Color Brush tool (`ToolMode.COLOR_BRUSH`, 9th exclusive tool, shortcut `K`, bundled `color-brush.svg`): `BrushBody` color swatch (`_ColorSwatchButton` + `QColorDialog` `DontUseNativeDialog`, default `#ffffff`, `QSettings` `"colorBrushColor"` persistence), direct solid-RGB disc painting onto working composite image with bbox-only display refresh, luminance-adaptive cursor, fresh-page `_original_image_numpy` capture (D-14 preserved on inpainted pages), Show Original (`P`) suppression + Restore (`O`) interop, Alt-gated box passthrough, `history.push_image_action` undo/redo, `.mas` persistence & `bake_typeset_page` export parity; 13 new headless tests (`test_gui_color_brush.py`); full headless suite 1776 passed, 9 skipped, 0 failed (1785 collected vs 1772 baseline) | 2026-12-29 | 539cd3f | — | [261229-veh-add-a-plain-color-brush-tool-that-paints](./quick/261229-veh-add-a-plain-color-brush-tool-that-paints/) |
+| 261231-0b8 | Bidirectional localhost HTTP image bridge & coordinated VRAM/RAM unloading between MAS and AIS (`C:\Src\flux3-klein-smoke`, commit `ee74c97`): `MangaOcr.unload_model()`, `core/ais_bridge.py` (`release_model_memory`, ephemeral `127.0.0.1:0` `AisBridgeServer` with `X-Bridge-Token` auth, AIS probe/auto-launch/push/unload), 9th EditSection button + Tools menu `Send to AIS`, Worker send + `QueuedConnection` receive (auto-switch back to originating page, `_original_image_numpy` preserved, `current_image` synced, dirty + undo/redo, 409 guards), remote unload + pre-GPU-op peer unload hooks, AIS `/api/unload` + `/api/bridge/*` + `Send to MAS` UI + tab heartbeat (`UI_VERSION` `v39-2026-12-31a`); AIS `test_bridge.py` (4/4) + `test_tone_reference.py` + `test_color_shadow.py` + `node --check` pass; MAS 9 new tests (`test_gui_ais_bridge.py`), full headless suite 1785 passed, 9 skipped, 0 failed (1794 collected vs 1785 baseline) | 2026-12-31 | 20e9651 | — | [261231-0b8-bidirectional-image-bridge-between-mas-a](./quick/261231-0b8-bidirectional-image-bridge-between-mas-a/) |
 
 ## Deferred Items
 
