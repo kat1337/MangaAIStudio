@@ -42,6 +42,15 @@ class MangaOcr:
     def langs() -> set[osl.LanguageCode]:
         return {osl.LanguageCode.jpn}
 
+    @classmethod
+    def unload_model(cls) -> bool:
+        """Drop the cached MangaOcrModel while preserving _instance and _init_args."""
+        if cls._instance is not None and cls._instance._model is not None:
+            cls._instance._model = None
+            logger.info("Unloaded MangaOcr model from memory")
+            return True
+        return False
+
     def initialize_model(self, *args, **kwargs):
         if self._model is None:
             if args or kwargs:

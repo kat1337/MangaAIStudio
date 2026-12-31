@@ -30,6 +30,10 @@ from __future__ import annotations
 
 import copy
 import math
+import os
+import threading
+import uuid
+import webbrowser
 from dataclasses import replace as dreplace
 from functools import partial
 from io import BytesIO
@@ -67,7 +71,7 @@ from PySide6.QtWidgets import (
 
 from manga_ai_studio.adapters.factory import backend_factory
 from manga_ai_studio.config.profile_manager import ProfileManager
-from manga_ai_studio.core import image_ops, project_io
+from manga_ai_studio.core import ais_bridge, image_ops, project_io
 from manga_ai_studio.core.image_ops import denoise_inpaint_region
 from manga_ai_studio.core.box_model import (
     DETECTED,
@@ -255,10 +259,24 @@ class MainWindow(QMainWindow):
     # abort_signal auto-injection). Must be a class-level Signal — PySide6
     # requires Signal to be defined on the class, not an instance.
     batch_abort_requested = Signal()
+    _ais_receive_requested = Signal(object)
+    _ais_unload_requested = Signal(object)
 
     def __init__(self, profile_manager: ProfileManager, parent=None) -> None:
         super().__init__(parent)
         self.profile_manager = profile_manager
+
+        # quick-261231-0b8: lazy bidirectional AIS bridge state (server is
+        # NOT started in __init__ so headless tests spawn zero sockets/threads).
+        self._ais_bridge_server: ais_bridge.AisBridgeServer | None = None
+        self._ais_bridge_used: bool = False
+        self._ais_port: int = 7865
+        self._ais_receive_requested.connect(
+            self._handle_ais_receive_on_gui, Qt.ConnectionType.QueuedConnection
+        )
+        self._ais_unload_requested.connect(
+            self._handle_ais_unload_on_gui, Qt.ConnectionType.QueuedConnection
+        )
 
         # Central canvas. Plan 09-01 (D-05): the canvas is no longer the
         # direct central widget — it is wrapped in a container with the
@@ -604,6 +622,7 @@ class MainWindow(QMainWindow):
             self.action_rotate_180,
             self.action_denoise,
             self.action_sharpen,
+            send_to_ais_action=self.action_send_to_ais,
         )
         self.section_edit = CollapsibleSection(
             "Edit",
@@ -1614,6 +1633,17 @@ class MainWindow(QMainWindow):
         self.action_sharpen.triggered.connect(self._on_sharpen)
         self.action_sharpen.setEnabled(False)
 
+        # quick-261231-0b8: bidirectional image bridge to Advanced Inpainting
+        # Studio (AIS) — lives in both the Edit section (9th button) and the
+        # Tools menu.
+        self.action_send_to_ais = QAction("Send to AIS", self)
+        self.action_send_to_ais.setToolTip(
+            "Send the current page to Advanced Inpainting Studio (AIS) and"
+            " release MAS VRAM."
+        )
+        self.action_send_to_ais.triggered.connect(self._on_send_to_ais)
+        self.action_send_to_ais.setEnabled(False)
+
         tools_menu = self.menuBar().addMenu("&Tools")
         tools_menu.addAction(self.action_detect_text)
         # NOTE (plan 08-05, A8): action_detect_boxes_mode is deliberately NOT
@@ -1644,6 +1674,8 @@ class MainWindow(QMainWindow):
         # precedent above). Menu-membership removal ONLY: no QAction
         # construction and NO setShortcut call was touched (these actions
         # carry no shortcuts — keyboard reachability is unchanged).
+        tools_menu.addSeparator()
+        tools_menu.addAction(self.action_send_to_ais)
         tools_menu.addSeparator()
         tools_menu.addAction(self.action_cancel_batch)
 
@@ -1973,6 +2005,7 @@ class MainWindow(QMainWindow):
             self.action_resize,
             self.action_denoise,
             self.action_sharpen,
+            self.action_send_to_ais,
         ):
             act.setEnabled(page_open and not self._op_running)
         # Plan 05-07: the numeric Crop… dialog (Edit menu) — same gating as
@@ -6613,6 +6646,7 @@ class MainWindow(QMainWindow):
         import cv2  # lazy import — keeps the main thread import-light
         import numpy as np
 
+        self._maybe_unload_ais_before_gpu_op()
         if progress_callback is not None:
             progress_callback.emit((10, "Loading image\u2026"))
         # Use np.fromfile + cv2.imdecode (NOT cv2.imread): cv2.imread fails on
@@ -7410,6 +7444,8 @@ class MainWindow(QMainWindow):
         Returns: {"image": result_rgb, "bbox": (x,y,w,h) or None,
                   "fill_count": int, "inpaint_count": int}
         """
+        if not fill_only:
+            self._maybe_unload_ais_before_gpu_op()
         # Detect legacy call: second arg is ndarray mask, third is Path
         is_legacy = isinstance(boxes_snapshot_or_mask, np.ndarray) and isinstance(manual_bin_or_path, (str, Path))
         if is_legacy:
@@ -8213,6 +8249,7 @@ class MainWindow(QMainWindow):
         import cv2  # lazy import — keeps the main thread import-light
         import numpy as np
 
+        self._maybe_unload_ais_before_gpu_op()
         try:
             image = cv2.imdecode(
                 np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR
@@ -8310,6 +8347,7 @@ class MainWindow(QMainWindow):
         import cv2  # lazy import — keeps the main thread import-light
         import numpy as np
 
+        self._maybe_unload_ais_before_gpu_op()
         image = cv2.imdecode(
             np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR
         )
@@ -8552,6 +8590,7 @@ class MainWindow(QMainWindow):
         ``Worker`` (unused — a single-region recognition has no progress
         subdivisions).
         """
+        self._maybe_unload_ais_before_gpu_op()
         model.load(self._resolve_ocr_model_path(), device="auto")
         return {"text": model.recognize(region_arr), "source": "screen_grab"}
 
@@ -10443,6 +10482,248 @@ class MainWindow(QMainWindow):
         if self._confirm_discard_changes():
             self.close()
 
+    # ------------------------------------------ AIS image bridge (quick-261231-0b8)
+    def _ais_dir(self) -> Path:
+        val = self._settings().value("aisDir", "")
+        if isinstance(val, str) and val.strip():
+            return Path(val.strip())
+        return ais_bridge.default_ais_dir()
+
+    def _ais_base_url(self) -> str:
+        return f"http://127.0.0.1:{self._ais_port}"
+
+    def _ensure_ais_bridge_server(self) -> ais_bridge.AisBridgeServer:
+        if self._ais_bridge_server is None or not self._ais_bridge_server.is_running:
+            srv = ais_bridge.AisBridgeServer(
+                on_receive=self._dispatch_ais_receive_from_http,
+                on_unload=self._dispatch_ais_unload_from_http,
+            )
+            srv.start()
+            self._ais_bridge_server = srv
+        return self._ais_bridge_server
+
+    def _maybe_unload_ais_before_gpu_op(self) -> None:
+        """Best-effort short-timeout unload ping to AIS before MAS runs heavy GPU inference."""
+        if getattr(self, "_ais_bridge_used", False):
+            ais_bridge.request_ais_unload(self._ais_base_url(), timeout=0.5)
+
+    def _on_send_to_ais(self) -> None:
+        """Send the current page composite to Advanced Inpainting Studio (AIS)."""
+        idx = self._current_page_index()
+        if self._op_running or idx is None or not (0 <= idx < len(self.image_files)):
+            return
+        composite = self.canvas.get_image_numpy()
+        if composite is None:
+            return
+        img_rgb = composite.copy()
+        page_path = str(Path(self.image_files[idx].path).resolve())
+        page_name = Path(self.image_files[idx].path).name
+
+        ais_bridge.release_model_memory()
+        srv = self._ensure_ais_bridge_server()
+        self._ais_bridge_used = True
+
+        session_id = uuid.uuid4().hex
+        ais_dir = self._ais_dir()
+        port = self._ais_port
+
+        worker = Worker(
+            self._run_send_to_ais_task,
+            img_rgb,
+            page_path,
+            page_name,
+            ais_dir,
+            port,
+            session_id,
+            srv.callback_url,
+            srv.unload_url,
+            srv.token,
+        )
+        worker.signals.result.connect(self._on_send_to_ais_finished)
+        worker.signals.error.connect(self._on_send_to_ais_error)
+        worker.signals.finished.connect(self._on_send_to_ais_cleanup)
+        worker.setAutoDelete(True)
+
+        self._op_running = True
+        self._refresh_action_states()
+        self.error_chip.hide()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+        self.status_bar_left.setText("Sending page to AIS\u2026")
+        QThreadPool.globalInstance().start(worker)
+
+    def _run_send_to_ais_task(
+        self,
+        img_rgb: np.ndarray,
+        page_path: str,
+        page_name: str,
+        ais_dir: Path,
+        port: int,
+        session_id: str,
+        callback_url: str,
+        unload_url: str,
+        token: str,
+        progress_callback=None,
+        abort_flag=None,
+    ) -> dict:
+        """Worker task: encode PNG, ensure AIS is running, and push to /api/bridge/load."""
+        image_b64 = ais_bridge.encode_rgb_to_png_data_url(img_rgb)
+        ais_bridge.ensure_ais_running(ais_dir, port=port)
+        base_url = f"http://127.0.0.1:{int(port)}"
+        resp = ais_bridge.post_image_to_ais(
+            base_url,
+            session_id=session_id,
+            page_path=page_path,
+            page_name=page_name,
+            callback_url=callback_url,
+            unload_url=unload_url,
+            token=token,
+            image_b64=image_b64,
+        )
+        return {
+            "session_id": session_id,
+            "tab_active": bool(resp.get("tab_active", False)),
+            "base_url": base_url,
+        }
+
+    def _on_send_to_ais_finished(self, result: dict) -> None:
+        if not result.get("tab_active", False):
+            url = f"{result['base_url']}/?bridge={result['session_id']}"
+            webbrowser.open(url)
+        self._show_transient_status("Page sent to AIS (VRAM released).")
+
+    def _on_send_to_ais_error(self, worker_error) -> None:
+        logger.error(f"Send to AIS failed: {worker_error}")
+        err_msg = str(worker_error[1]) if isinstance(worker_error, tuple) and len(worker_error) > 1 else str(worker_error)
+        self.status_bar_left.setText(f"Send to AIS failed: {err_msg}")
+        self.error_chip.setText(f"Send to AIS failed: {err_msg}")
+        self.error_chip.show()
+
+    def _on_send_to_ais_cleanup(self) -> None:
+        self._op_running = False
+        self.progress_bar.hide()
+        self._refresh_action_states()
+
+    def _dispatch_ais_receive_from_http(self, req_data: dict) -> tuple[int, dict]:
+        done_event = threading.Event()
+        result_box: list[tuple[int, dict]] = []
+        payload = {
+            **req_data,
+            "done_event": done_event,
+            "result_box": result_box,
+        }
+        self._ais_receive_requested.emit(payload)
+        if not done_event.wait(timeout=30.0) or not result_box:
+            return 504, {"error": "Timed out waiting for Manga AI Studio GUI thread."}
+        return result_box[0]
+
+    def _dispatch_ais_unload_from_http(self) -> tuple[int, dict]:
+        done_event = threading.Event()
+        result_box: list[tuple[int, dict]] = []
+        payload = {
+            "done_event": done_event,
+            "result_box": result_box,
+        }
+        self._ais_unload_requested.emit(payload)
+        if not done_event.wait(timeout=30.0) or not result_box:
+            return 504, {"error": "Timed out waiting for Manga AI Studio GUI thread."}
+        return result_box[0]
+
+    def _handle_ais_receive_on_gui(self, req: dict) -> None:
+        done_event: threading.Event = req["done_event"]
+        result_box: list[tuple[int, dict]] = req["result_box"]
+        try:
+            if self._op_running:
+                result_box.append((409, {"error": "MAS is busy with another operation."}))
+                return
+
+            page_path = req.get("page_path")
+            image_rgb = req.get("image_rgb")
+            if not isinstance(page_path, str) or not page_path.strip():
+                result_box.append((409, {"error": "Missing originating page path."}))
+                return
+
+            target_norm = os.path.normcase(str(Path(page_path).resolve()))
+            match_idx: int | None = None
+            for i, imf in enumerate(self.image_files):
+                if os.path.normcase(str(Path(imf.path).resolve())) == target_norm:
+                    match_idx = i
+                    break
+
+            if match_idx is None:
+                result_box.append((409, {"error": "Originating page is no longer open in MAS."}))
+                return
+
+            if match_idx != self._current_page_index():
+                self.file_table.select_path(self.image_files[match_idx].path)
+
+            pre_img = self.canvas.get_image_numpy()
+            if pre_img is None:
+                result_box.append((409, {"error": "No image loaded on originating page in MAS."}))
+                return
+
+            if (
+                not isinstance(image_rgb, np.ndarray)
+                or image_rgb.dtype != np.uint8
+                or image_rgb.shape != pre_img.shape
+            ):
+                result_box.append(
+                    (
+                        409,
+                        {
+                            "error": (
+                                f"Image dimensions changed in MAS "
+                                f"({pre_img.shape} vs {getattr(image_rgb, 'shape', None)})."
+                            )
+                        },
+                    )
+                )
+                return
+
+            bbox = ais_bridge.compute_changed_bbox(pre_img, image_rgb)
+            if bbox is None:
+                self._show_transient_status("AIS image identical \u2014 no changes applied.")
+                result_box.append((200, {"ok": True, "changed": False}))
+                return
+
+            x, y, w, h = bbox
+            pre_patch = pre_img[y : y + h, x : x + w].copy()
+            self.canvas.set_image_from_numpy(image_rgb, bbox=bbox)
+
+            composite = self.canvas.get_image_numpy()
+            if composite is not None:
+                self.image_files[match_idx].current_image = composite
+
+            self._set_session_dirty()
+            self._refresh_action_states()
+            if self.history is not None:
+                self.history.push_image_action(x, y, pre_patch)
+
+            self.raise_()
+            self.activateWindow()
+            self._show_transient_status("Applied cleaned image from AIS.")
+            result_box.append((200, {"ok": True, "changed": True, "bbox": [x, y, w, h]}))
+        except Exception as exc:
+            logger.error(f"AIS receive handler error: {exc}")
+            result_box.append((500, {"error": str(exc)}))
+        finally:
+            done_event.set()
+
+    def _handle_ais_unload_on_gui(self, req: dict) -> None:
+        done_event: threading.Event = req["done_event"]
+        result_box: list[tuple[int, dict]] = req["result_box"]
+        try:
+            if self._op_running:
+                result_box.append((409, {"error": "MAS is busy with another operation."}))
+                return
+            info = ais_bridge.release_model_memory()
+            result_box.append((200, {"ok": True, **info}))
+        except Exception as exc:
+            logger.error(f"AIS unload handler error: {exc}")
+            result_box.append((500, {"error": str(exc)}))
+        finally:
+            done_event.set()
+
     def closeEvent(self, event) -> None:
         """Window close (X / Alt+F4) -> the D-07 Unsaved Changes gate.
 
@@ -10467,6 +10748,9 @@ class MainWindow(QMainWindow):
         self._close_grab_overlay()
         if getattr(self, "ocr_grab_panel", None) is not None:
             self.ocr_grab_panel.hide()
+        if getattr(self, "_ais_bridge_server", None) is not None:
+            self._ais_bridge_server.stop()
+            self._ais_bridge_server = None
         event.accept()
 
 

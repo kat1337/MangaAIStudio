@@ -201,13 +201,13 @@ class CollapsibleSection(QWidget):
 
 
 class EditSection(QWidget):
-    """The Edit section body (plan 09-03, UI-05/D-08): seven default-action
-    buttons in a 2-column grid.
+    """The Edit section body (plan 09-03, UI-05/D-08): default-action
+    buttons in a 2-column grid (9 buttons including quick-261231-0b8 Send to AIS).
 
     Pure relocation of proven entry points — the constructor receives the
-    SEVEN LIVE MainWindow QActions (Curves…, Crop… numeric dialog, Resize…,
-    Rotate 90° CW / CCW / 180°, and the quick-260927-gde Denoise…) and binds
-    each text ``QToolButton`` with ``setDefaultAction``.
+    LIVE MainWindow QActions (Curves…, Crop… numeric dialog, Resize…,
+    Rotate 90° CW / CCW / 180°, Denoise…, Sharpen…, and optionally Send to AIS)
+    and binds each text ``QToolButton`` with ``setDefaultAction``.
     Labels/tooltips/status-tips and the enabled-state gating
     (``_refresh_action_states``) are inherited from the actions for free;
     there is NO lambda wiring, NO re-created action, and NO new op logic
@@ -224,6 +224,7 @@ class EditSection(QWidget):
         rotate_180_action,
         denoise_action=None,
         sharpen_action=None,
+        send_to_ais_action=None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -237,13 +238,9 @@ class EditSection(QWidget):
         grid.setVerticalSpacing(8)
 
         # D-08 order: dialogs first (Curves…, Crop… dialog, Resize…), then the
-        # three instant rotates, then the quick-260927-gde Denoise… dialog,
-        # then the quick-260927-wl2 Sharpen… dialog.
+        # three instant rotates, then Denoise…, Sharpen…, and Send to AIS (9th).
         # The Crop TOOL (G) is NOT here — it stays a strip button
         # (action_tool_crop); this grid binds action_crop_dialog.
-        # ``denoise_action``/``sharpen_action`` are keyword-friendly optional
-        # only for import back-compat; MainWindow ALWAYS passes them (the
-        # 7th and 8th buttons exist).
         if denoise_action is None:
             raise TypeError("EditSection requires denoise_action (the 7th button)")
         if sharpen_action is None:
@@ -258,6 +255,8 @@ class EditSection(QWidget):
             denoise_action,
             sharpen_action,
         ]
+        if send_to_ais_action is not None:
+            actions.append(send_to_ais_action)
         self.buttons: list[QToolButton] = []
         for i, act in enumerate(actions):
             btn = QToolButton(self)
